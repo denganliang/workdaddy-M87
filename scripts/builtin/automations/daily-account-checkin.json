@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
   "id": "daily-account-checkin",
-  "revision": 2,
+  "revision": 3,
   "name": "循环账号静默签到",
-  "description": "使用各账号 token 签到，不切换当前账号；跳过今日已签到账号。每小时、客户端加载和打开面板时检查，每天只签到一次。",
+  "description": "使用各账号 token 签到 不切换当前账号 跳过今日已签到账号 每小时 客户端加载和打开面板时检查 每天只签到一次",
   "enabled": true,
   "trigger": {
     "type": "clientLoaded",
@@ -54,7 +54,7 @@
               "then": [
                 {
                   "op": "log.write",
-                  "message": "账号 {account}：上次签到失败未满 30 分钟，跳过本次检查。",
+                  "message": "账号 {account} 上次签到失败未满 30 分钟 跳过本次检查",
                   "params": {
                     "account": "{{account.uid}}"
                   }
@@ -87,7 +87,7 @@
                         "left": "{{vars.checkin.ok}}",
                         "operator": "truthy"
                       },
-                      "message": "该账号签到未成功，请检查登录状态或签到活动"
+                      "message": "该账号签到未成功 请检查登录状态或签到活动"
                     },
                     {
                       "op": "state.set",
@@ -114,7 +114,7 @@
                     },
                     {
                       "op": "log.write",
-                      "message": "账号 {account}：签到失败，30 分钟内不再重试：{reason}",
+                      "message": "账号 {account} 签到失败 30 分钟内不再重试 {reason}",
                       "params": {
                         "account": "{{account.uid}}",
                         "reason": "{{vars.error.message}}"
@@ -128,7 +128,7 @@
           "else": [
             {
               "op": "log.write",
-              "message": "账号 {account}：今天已签到检查过，跳过。",
+              "message": "账号 {account} 今天已签到检查过 跳过",
               "params": {
                 "account": "{{account.uid}}"
               }
@@ -139,5 +139,8 @@
     }
   ],
   "onSuccess": [],
-  "onFailure": []
+  "onFailure": [],
+  "upgradeFromContentHashes": [
+    "8d22e91d6533702949332159da5b071eec0d9383dded9ed5c215fe4359f1d6e8"
+  ]
 }

@@ -71,9 +71,13 @@ function Stop-SmokeInstance([string]$DataDir, [int]$Port, $Process) {
 }
 
 # profiles.js 是四产品与包名的唯一来源，冒烟不另写一份清单。
+# 不经过 Out-String：它会按控制台缓冲区宽度折行，把长 JSON 折断。
+# 也不用 @(ConvertFrom-Json ...)：Windows PowerShell 5.1 把解析出的数组当单个对象
+# 输出，@() 包完只剩 1 项，四个产品会被读成一个。用 foreach 语句展开，5.1 与 7 一致。
 $productsJson = & node -e "const { BUILD_PRODUCTS } = require(process.argv[1]); console.log(JSON.stringify(Object.entries(BUILD_PRODUCTS).map(([id, p]) => ({ id, fileBase: p.fileBase, packageName: p.packageName }))))" (Join-Path $repoRoot 'scripts\profiles.js')
 if ($LASTEXITCODE -ne 0) { throw '无法从 profiles.js 读取产品清单' }
-$products = @($productsJson | Out-String | ConvertFrom-Json)
+$products = @()
+foreach ($entry in (ConvertFrom-Json ((@($productsJson) -join "`n")))) { $products += $entry }
 if ($products.Count -ne 4) { throw "期望 4 个产品，实际 $($products.Count) 个" }
 
 $tempRoot = Join-Path $env:TEMP ('workdaddy-smoke-' + [guid]::NewGuid().ToString('N'))
@@ -167,7 +171,9 @@ foreach ($product in $products) {
     cdpPort = $cdpPort
     status = 'fail'
     panel = 'skipped'
-    residual = $true
+    # 默认没有残留是对的：没启动过实例就谈不上残留进程。只有真正拉起来
+    # 并在 Stop-SmokeInstance 里探测过端口，才可能产生 residual=true。
+    residual = $false
     zip = ''
   }
 
@@ -185,7 +191,11 @@ foreach ($product in $products) {
       Sort-Object LastWriteTime -Descending | Select-Object -First 1
   }
   if (-not $zip) {
-    Write-Host ("[smoke] {0}: 未找到便携包，跳过（端口 ui={1} cdp={2}）" -f $base, $uiPort, $cdpPort)
+    # 找不到包时把目录里的真实文件名一起打出来：CI 里这一步失败通常不是命名
+    # 规则的问题，而是产物没上传或下载模式不匹配，光说「未找到」无从判断。
+    $seen = @(Get-ChildItem -LiteralPath $ReleaseDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Write-Host ("[smoke] {0}: 未找到便携包，跳过（端口 ui={1} cdp={2}；{3} 下 {4} 个文件: {5}）" -f `
+      $base, $uiPort, $cdpPort, $ReleaseDir, $seen.Count, (($seen | Select-Object -First 12) -join ', '))
     $result.panel = 'skip-no-package'
     $results += $result
     continue
@@ -265,6 +275,20 @@ foreach ($product in $products) {
       } else {
         # CI 没有安装客户端时 CDP 不可达，只验证服务端；面板检查记录为跳过。
         $result.panel = 'skip-no-renderer'
+      }
+    } else {
+      # 失败时把启动器 / watchdog / daemon 的日志尾部打到 CI 输出里，
+      # 否则只剩一行 status=fail，无法判断是没启动、启动报错还是端口不对。
+      $detail = if ($status) { "ok=$($status.ok) profile=$($status.profile.id)" } else { '无响应' }
+      Write-Host ("[smoke] {0}: {1} 秒内未就绪 ui={2}（{3}）" -f $base, $StartupTimeoutSeconds, $uiPort, $detail)
+      foreach ($logName in @('launcher.log', 'watchdog.log', 'daemon.log')) {
+        $logPath = Join-Path $dataDir $logName
+        if (Test-Path -LiteralPath $logPath) {
+          Write-Host ("[smoke] {0}: {1} 尾部:" -f $base, $logName)
+          Get-Content -LiteralPath $logPath -Tail 15 -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host ("[smoke]   " + $_)
+          }
+        }
       }
     }
   } finally {

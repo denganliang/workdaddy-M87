@@ -9,8 +9,9 @@ const fields = {
   is_playground:'isPlayground',source_mode:'sourceMode',is_background_automation:'isBackgroundAutomation',
   mode:'mode',model:'model',expert_id:'expertId',expert_locale:'expertLocale',expert_runtime_identity:'expertRuntimeIdentity',
   expert_marketplace:'expertMarketplace',permission_mode:'permissionMode',use_sandbox_cli:'useSandboxCli',project_id:'projectId',
+  pinned:'pinned',pinned_at:'pinnedAt',
 };
-const numeric = new Set(['created_at','updated_at','last_activity_at','deleted_at','is_playground','is_background_automation','use_sandbox_cli']);
+const numeric = new Set(['created_at','updated_at','last_activity_at','deleted_at','is_playground','is_background_automation','use_sandbox_cli','pinned','pinned_at']);
 function sessionRow(value) {
   const row = {};
   for (const [key, source] of Object.entries(fields)) {

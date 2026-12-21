@@ -9,7 +9,7 @@ function exportTasks(tasks, ids) {
   if (!Array.isArray(ids) || !ids.length || ids.length > MAX_TASKS || ids.some(id => typeof id !== 'string')) throw new Error('请先勾选要导出的任务');
   const selected = [...new Set(ids)].map(id => {
     const task = tasks.find(t => t.id === id);
-    if (!task) throw new Error('所选任务不存在，请刷新后重试');
+    if (!task) throw new Error('所选任务不存在 请刷新后重试');
     const { compatible, manualRunnable, ...definition } = task;
     return definition;
   });
@@ -31,11 +31,12 @@ function readFiles(payload) {
   const files = bytes.length >= 2 && bytes.readUInt16LE(0) === 0x4b50 ? decodeZip(bytes) : [{ name: 'task.json', content: bytes }];
   const documents = files.filter(f => !f.name.endsWith('/') && !f.name.startsWith('__MACOSX/') && !/(^|\/)\.DS_Store$/.test(f.name));
   if (!documents.length || documents.length > MAX_TASKS) throw new Error('单次支持导入 1–200 个任务');
-  if (documents.some(f => !/\.json$/i.test(f.name) || f.content.length > MAX_ENTRY_BYTES)) throw new Error('ZIP 内只能包含任务 JSON，单个任务不能超过 1 MiB');
+  if (documents.some(f => !/\.json$/i.test(f.name) || f.content.length > MAX_ENTRY_BYTES)) throw new Error('ZIP 内只能包含任务 JSON 单个任务不能超过 1 MiB');
   return documents;
 }
-function previewImport(payload, existingTasks, runtime) {
+function previewImport(payload, existingTasks, runtime, profileId) {
   const seen = new Set(existingTasks.map(t => t.id));
+  const resolvedProfileId = profileId || (runtime && runtime.profileId);
   const entries = readFiles(payload).map((file, index) => {
     const key = String(index), sha256 = crypto.createHash('sha256').update(file.content).digest('hex');
     let name = file.name;
@@ -44,7 +45,7 @@ function previewImport(payload, existingTasks, runtime) {
       const definition = doc && (doc.kind ? doc.task : doc.task || doc);
       if (!definition || typeof definition !== 'object' || !Array.isArray(definition.steps)) throw new Error('文件不是自动化任务 JSON');
       name = String(doc.name || definition.name || file.name).slice(0, 120);
-      const preview = previewPackage(file.content, { runtime });
+      const preview = previewPackage(file.content, { runtime, profileId: resolvedProfileId });
       if (!preview.compatible) return { key, name, compatible: false, existing: false, issues: preview.issues, task: null };
       const task = preview.task;
       if (preview.kind === 'package') {

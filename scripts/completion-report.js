@@ -54,24 +54,24 @@ async function runCompletionReport(options) {
   let idleSince = null;
   const check = () => {
     if (options.isCancelled && options.isCancelled()) throw new Error('用户停止任务');
-    if (options.primaryUid() !== primary || (options.currentAccount() || {}).uid !== source.uid) throw new Error('账号已变化，本次完成汇报已终止');
+    if (options.primaryUid() !== primary || (options.currentAccount() || {}).uid !== source.uid) throw new Error('账号已变化 本次完成汇报已终止');
   };
   const done = new Set(['completed', 'done']);
   const ended = new Set([...done, 'terminated', 'cancelled', 'canceled', 'failed', 'error', 'archived', 'deleted', 'killed']);
-  if (options.log) options.log('等待当前账号的全部 WorkBuddy 会话完成（待确认和队列未清空时继续等待）');
+  if (options.log) options.log('等待当前账号的全部 WorkBuddy 会话完成 待确认和队列未清空时继续等待');
   while (now() - started < timeout) {
     check();
     const snapshot = await options.snapshot(source.uid);
     check();
-    if (!snapshot || !snapshot.known || !Array.isArray(snapshot.sessions) || !snapshot.sessions.length) throw new Error('无法确认全部会话状态，未发送汇报');
+    if (!snapshot || !snapshot.known || !Array.isArray(snapshot.sessions) || !snapshot.sessions.length) throw new Error('无法确认全部会话状态 未发送汇报');
     let busy = false;
     const present = new Set();
     for (const record of snapshot.sessions) {
       present.add(record.id);
-      if (observed.has(record.id) && ended.has(record.status) && !done.has(record.status)) throw new Error('监听中的会话被停止或失败，未发送完成汇报');
+      if (observed.has(record.id) && ended.has(record.status) && !done.has(record.status)) throw new Error('监听中的会话被停止或失败 未发送完成汇报');
       if (record.busy || !ended.has(record.status)) { busy = true; observed.add(record.id); }
     }
-    if ([...observed].some(id => !present.has(id))) throw new Error('监听中的会话状态丢失，未发送汇报');
+    if ([...observed].some(id => !present.has(id))) throw new Error('监听中的会话状态丢失 未发送汇报');
     if (busy) idleSince = null;
     else if (idleSince === null) idleSince = now();
     else if (now() - idleSince >= 2000) {
@@ -83,6 +83,6 @@ async function runCompletionReport(options) {
     }
     await wait(1000);
   }
-  throw new Error('等待全部会话完成超时，未发送汇报');
+  throw new Error('等待全部会话完成超时 未发送汇报');
 }
 module.exports = { runCompletionReport, probeAccountCompletion };

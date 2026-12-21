@@ -19,6 +19,7 @@ const bridgeSource = readSource('renderer-api-bridge.js');
 const accountBridgeSource = readSource('account-bridge.js');
 const updateServiceSource = readSource('update-service.js');
 const zipScript = readSource('build-win-zip.sh');
+const nativeScript = readSource('build-windows-native.ps1');
 const profiles = require('../profiles.js');
 const { releaseVersion, compareVersions } = require('../update-service.js');
 
@@ -29,7 +30,7 @@ test('构建清单覆盖 daemon 加载的全部运行时模块', () => {
   const missing = [...required].filter((name) => fs.existsSync(path.join(root, name)) && !profiles.BUILD_RUNTIME_FILES.includes(name));
   assert.deepEqual(missing, [], 'daemon 顶层 require 的模块必须全部进入 BUILD_RUNTIME_FILES');
   // macOS 只按清单复制运行时；漏一个模块就是启动即 MODULE_NOT_FOUND。
-  assert.ok(profiles.BUILD_RUNTIME_FILES.includes('rotation-plan.js'), 'rotation-plan.js 必须进入构建清单');
+  assert.ok(profiles.BUILD_RUNTIME_FILES.includes('credit-usage-store.js'), 'credit-usage-store.js 必须进入构建清单');
 });
 
 test('包名映射只有一个来源', () => {
@@ -66,6 +67,23 @@ test('CodeDaddy 桥接与服务端使用同一请求体上限', () => {
   assert.match(bridgeSource, /inflight\.delete\(key\); req\.destroy\(new Error\('请求已取消'\)\)/, '取消必须真正中止上游请求');
   assert.match(bridgeSource, /signal\.addEventListener\('abort', abort, \{once:true\}\)/, '页面 AbortSignal 必须转发');
   assert.match(bridgeSource, /kind:'cancel',targetId:id/, '取消消息必须带目标请求 id');
+});
+
+// 大归档导入的等待口径：分片上传的收尾回包要等 daemon 解密、解压、落盘与写库，
+// 普通请求的 120/125 秒上限会先把连接掐断，看起来就像「导入失败」。
+test('会话导入的等待上限单独放宽，分片收尾不再按空闲计时销毁', () => {
+  const uploadWait = Number((bridgeSource.match(/const UPLOAD_WAIT_MS = (\d+);/) || [])[1]);
+  const requestWait = Number((bridgeSource.match(/const REQUEST_TIMEOUT_MS = (\d+);/) || [])[1]);
+  assert.ok(uploadWait > requestWait, '导入等待必须长于普通请求');
+  assert.match(bridgeSource, /req\.setTimeout\(timeoutMs \|\| REQUEST_TIMEOUT_MS/, 'socket 超时按调用方传入，默认仍是普通口径');
+  assert.match(bridgeSource, /openRequest\(path,method,contentType,request\.totalBytes,UPLOAD_WAIT_MS\)/, '上传通道必须使用放宽后的等待');
+  assert.match(bridgeSource, /transmit\(\{kind:'upload-end',uploadId:uploadId\},token,signal,UPLOAD_WAIT_MS\)/, '页面侧收尾等待同样放宽');
+  assert.match(bridgeSource, /clearTimeout\(upload\.timer\);\s*upload\.req\.end\(\);/, '分片发完后必须停掉空闲计时，否则服务端处理期间连接被销毁');
+  assert.match(
+    bridgeSource,
+    /function installRendererBridge\(binding\) \{[\s\S]*?var UPLOAD_WAIT_MS = 300000;/,
+    '注入函数必须自带等待上限，不能引用模块作用域变量'
+  );
 });
 
 test('版本解析复用同一套实现，带产品前缀的 tag 也能解析', () => {
@@ -121,12 +139,12 @@ test('新功能界面文案不带解释句、括号与句末标点', () => {
   assert.doesNotMatch(injectSource, /全部导入（/, '按钮不带括号计数，数量放状态行');
   assert.match(
     injectSource,
-    /id="wbs-lite-help">关闭毛玻璃，动画与视频壁纸，后台轮询降低频率</,
+    /id="wbs-lite-help">关闭毛玻璃 动画与视频壁纸 后台轮询降低频率</,
     '低负载说明只保留一句'
   );
   assert.match(
     injectSource,
-    /'关闭毛玻璃，动画与视频壁纸，后台轮询降低频率': 'Turns off[^']*frequency',/,
+    /'关闭毛玻璃 动画与视频壁纸 后台轮询降低频率': 'Turns off[^']*frequency',/,
     '英文说明同样不带句末句号'
   );
 });
@@ -137,6 +155,10 @@ test('原生启动器用目录模式编译并带图标资源，便携版 EXE 不
   assert.match(zipScript, /GO111MODULE=off/, '启动器必须在 GOPATH 模式下按包目录编译');
   assert.match(zipScript, /-o "\$NATIVE_LAUNCHER" \.\/scripts\/windows-native(?!\/)/, '必须编译包目录而不是 main.go');
   assert.doesNotMatch(zipScript, /-o "\$NATIVE_LAUNCHER" \.\/scripts\/windows-native\/main\.go/, '不能再用文件列表模式编译');
+  // 开发脚本也是入口：按 main.go 编译同样会丢掉 rsrc.syso，本地双击的 EXE 会变白纸。
+  assert.match(nativeScript, /GO111MODULE = 'off'/, 'build-windows-native.ps1 必须用目录模式编译');
+  assert.match(nativeScript, /'\.\/scripts\/windows-native'/, 'build-windows-native.ps1 必须编译包目录而不是 main.go');
+  assert.doesNotMatch(nativeScript, /-o \$OutputPath \$source/, 'build-windows-native.ps1 不能再用文件列表模式编译');
 
   const sysoPath = path.join(root, 'windows-native', 'rsrc.syso');
   assert.ok(fs.existsSync(sysoPath), '缺少 windows-native/rsrc.syso，EXE 会没有图标');
@@ -208,3 +230,98 @@ test('发布脚本给内部函数传参必须与函数声明一致', () => {
   }
   assert.deepEqual(problems, [], '传了未声明的参数，PowerShell 会在运行到那一步时直接失败');
 });
+
+test('Windows 发布构建复用统一的 Git Bash 探测，便携版 Git 不再漏检', () => {
+  // build-win-release.ps1 曾只查 Program Files\Git；PATH 里的便携版 Git 与
+  // GIT_BASH_PATH 全部漏掉，一键发布在没装标准 Git 的机器上直接报找不到 bash.exe。
+  const source = readSource('build-win-release.ps1');
+  assert.match(source, /release-local\.js/, '构建脚本必须调用同一份 findGitBash');
+  assert.match(source, /findGitBash\(\)/, '不能在本脚本里再写一套候选路径');
+  assert.match(source, /\$gitBashCandidates = @\(\$resolvedBash\)/, '探测结果必须进入候选列表');
+  assert.match(source, /FromBase64String/, '中文路径必须按 UTF-8 解码，不能让 PowerShell 用 ANSI 读坏');
+  assert.match(source, /if \(-not \$GitBashPath\)/, '显式 -GitBashPath 仍应优先');
+});
+// 发布包只带运行期文件：测试、Inno 脚本、Go 源码与构建脚本不能随包分发。
+test('build-win-zip.sh 剔除开发资产且保留运行期入口', () => {
+  assert.match(zipScript, /for dev_dir in test win windows-native macos-app-shell/);
+  assert.match(zipScript, /rm -rf "\$STAGE\/scripts\/\$dev_dir"/);
+  assert.match(zipScript, /\/build-\*/);
+  assert.match(zipScript, /apply-update\.vbs windows-process-boundary\.ps1 launcher\.cmd/, '运行期入口必须硬校验存在');
+});
+
+// 四个 Windows 产品的面板注入无条件读取品牌 SVG；staging 误删 assets 会在启动即 ENOENT。
+test('build-win-zip.sh staging 保留运行期品牌 SVG 并硬校验存在', () => {
+  assert.doesNotMatch(zipScript, /rm -rf "\$STAGE\/scripts\/assets"/, '不得整目录删除 scripts/assets');
+  assert.match(zipScript, /\$STAGE\/scripts\/assets\/dmg-layout/, '仅删除 macOS 专属 dmg-layout');
+  assert.match(zipScript, /WorkDaddy\.icns/, '仅删除 macOS 图标');
+  assert.match(zipScript, /macos-dmg-background\.svg/, '仅删除 macOS DMG 背景');
+  const runtimeCheck = zipScript.match(/for runtime_file in ([^;]+); do/);
+  assert.ok(runtimeCheck, '运行期文件硬校验清单必须存在');
+  for (const asset of [
+    'assets/workdaddy-logo.svg',
+    'assets/workbuddy-buddy-mark.svg',
+    'assets/workdaddy-app-icon-source.svg',
+  ]) {
+    assert.ok(runtimeCheck[1].includes(asset), `${asset} 必须进入运行期硬校验`);
+    assert.ok(fs.existsSync(path.join(root, '..', 'scripts', asset)), `${asset} 必须在仓库中存在`);
+  }
+});
+
+// atomic-file-write.copyTreeSync：注入 fs 统一生效、目标存在统一 EEXIST、部分失败清理本次创建目录。
+test('copyTreeSync 使用注入 fs、悬空/已有链接按 EEXIST 拒绝并清理部分失败目录', (t) => {
+  const os = require('node:os');
+  const { copyTreeSync, renameWithRetry } = require('../atomic-file-write.js');
+  assert.equal(typeof renameWithRetry, 'function');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-copytree-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const srcDir = path.join(tmp, 'src');
+  fs.mkdirSync(path.join(srcDir, 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(srcDir, 'a.txt'), 'A');
+  fs.writeFileSync(path.join(srcDir, 'nested', 'b.txt'), 'B');
+
+  // 目标已有符号链接（含悬空链接）：旧实现会静默成功或抛不可读的 OS 错误。
+  // Windows 未授予符号链接权限时跳过链接分支，保留行为级失败清理断言。
+  const existingLink = path.join(tmp, 'existing-link');
+  let canSymlink = true;
+  try {
+    fs.symlinkSync(path.join(tmp, 'missing-target'), existingLink, 'file');
+  } catch (_) { canSymlink = false; }
+  if (canSymlink) {
+    assert.throws(
+      () => copyTreeSync(srcDir, existingLink),
+      (error) => error && error.code === 'EEXIST' && /目标已存在/.test(error.message),
+      '已存在的悬空链接必须按 EEXIST 拒绝'
+    );
+    const danglingLink = path.join(tmp, 'dangling');
+    fs.symlinkSync(path.join(tmp, 'no-such'), danglingLink, 'file');
+    assert.throws(
+      () => copyTreeSync(danglingLink, existingLink),
+      (error) => error && error.code === 'EEXIST',
+      '目标已存在时符号链接源同样抛 EEXIST'
+    );
+  }
+
+  // 部分失败：第二次 copyFileSync 抛错，本次创建的目标目录树必须被清理。
+  const targetDir = path.join(tmp, 'target');
+  let copies = 0;
+  const lstatTargets = [];
+  const injected = Object.create(fs);
+  injected.copyFileSync = (...args) => {
+    copies += 1;
+    if (copies === 2) throw Object.assign(new Error('simulated disk failure'), { code: 'EIO' });
+    return fs.copyFileSync(...args);
+  };
+  injected.lstatSync = (target, ...rest) => {
+    lstatTargets.push(String(target));
+    return fs.lstatSync(target, ...rest);
+  };
+  assert.throws(
+    () => copyTreeSync(srcDir, targetDir, { fs: injected }),
+    /simulated disk failure/
+  );
+  assert.ok(copies >= 2, '必须走注入 fs 的 copyFileSync');
+  assert.ok(lstatTargets.includes(targetDir), '目标存在性必须通过注入 fs 的 lstat 判定');
+  assert.equal(fs.existsSync(targetDir), false, '部分失败必须清理本次创建的目标目录');
+});
+

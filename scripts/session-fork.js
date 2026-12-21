@@ -28,7 +28,7 @@ const MAX_RECORD_BYTES = 64 * 1024 * 1024;
 const MAX_ANCHOR = 100000;
 // 分叉后标题的长度上限（含后缀）
 const TITLE_LIMIT = 60;
-const DEFAULT_SUFFIX = '（分支）';
+const DEFAULT_SUFFIX = ' 分支';
 // harness 注入块的起始标记：这类 user 记录不是用户真说的话
 const INJECTED_PREFIX = /^\s*<(cb_summary|system-reminder|additional_data|identity_context|task-notification)/;
 // 锚点只计这两种角色的消息
@@ -162,7 +162,7 @@ function planFork(text, spec, options = {}) {
   if (anchors.length === 0) return { ok: false, reason: '会话里没有可分叉的消息', records: parsed.records, anchors, skipped: parsed.skipped };
 
   const anchor = resolveAnchor(spec, anchors);
-  if (!anchor) return { ok: false, reason: `锚点没解析出来：${String(spec)}`, records: parsed.records, anchors, skipped: parsed.skipped };
+  if (!anchor) return { ok: false, reason: `锚点没解析出来 ${String(spec)}`, records: parsed.records, anchors, skipped: parsed.skipped };
 
   const cut = cutIndexFor(anchor, parsed.records);
   const kept = parsed.records.slice(0, cut);
@@ -198,7 +198,7 @@ function planForkAtMessage(text, selection) {
     return invalid('分支消息参数无效');
   }
   const parsed = parseRecords(text);
-  if (parsed.skipped) return invalid('会话记录正在写入或包含损坏的行，请稍后重试');
+  if (parsed.skipped) return invalid('会话记录正在写入或包含损坏的行 请稍后重试');
 
   // The renderer may hide task-notification user records and merge consecutive
   // assistant records from one streamed turn. The selected role guards the
@@ -242,7 +242,7 @@ function planForkAtMessage(text, selection) {
 /** 锚点清单的一行文本（CLI 与面板共用同一份格式） */
 function describeAnchor(anchor) {
   const text = anchor.text.replace(/\s+/g, ' ').trim();
-  return `#${String(anchor.n).padStart(3)} | ${clockOf(anchor.timestamp)} | ${anchor.role.padEnd(9)} | ${text.slice(0, 70)}（${anchor.chars} 字）`;
+  return `#${String(anchor.n).padStart(3)} | ${clockOf(anchor.timestamp)} | ${anchor.role.padEnd(9)} | ${text.slice(0, 70)} ${anchor.chars} 字`;
 }
 
 /** 在数据根下按会话 ID 找记录文件；找不到返回 null（与 daemon 的产物收集口径一致） */
@@ -270,7 +270,7 @@ function findSessionFile(dataDir, sessionId) {
 function readRecordsFile(file) {
   const stat = fs.statSync(file);
   if (!stat.isFile()) throw new Error('会话记录不是普通文件');
-  if (stat.size > MAX_RECORD_BYTES) throw new Error('会话记录过大，已拒绝读取');
+  if (stat.size > MAX_RECORD_BYTES) throw new Error('会话记录过大 已拒绝读取');
   return fs.readFileSync(file, 'utf8');
 }
 
@@ -293,8 +293,8 @@ const USAGE = [
   'node scripts/session-fork.js --id <会话ID> --until "09-17 15:30"',
   'node scripts/session-fork.js --file <记录文件> --until 7',
   '',
-  '  --data-dir <路径>   WorkBuddy 数据根（默认取当前 profile）',
-  '  --max <n>           锚点清单最多显示多少条（默认 60）',
+  '  --data-dir <路径>   WorkBuddy 数据根 默认取当前 profile',
+  '  --max <n>           锚点清单最多显示多少条 默认 60',
   '  --out <文件>        把分叉后的记录文本写到指定文件',
   '  --dry-run           配合 --out 时只回显不落盘',
   '  --json              以 JSON 输出结果摘要',
@@ -320,7 +320,7 @@ function main() {
       try { dataDir = require('./lib.js').defaultDataDir(); } catch (_) { dataDir = ''; }
     }
     if (!dataDir) {
-      console.error('无法确定 WorkBuddy 数据根，请用 --data-dir 指定');
+      console.error('无法确定 WorkBuddy 数据根 请用 --data-dir 指定');
       return 1;
     }
     const found = findSessionFile(dataDir, String(id));
@@ -342,15 +342,15 @@ function main() {
     const max = Number(args.max) > 0 ? Number(args.max) : 60;
     console.log(`# ${file}`);
     console.log(`# ${parsed.records.length} 条记录 | ${anchors.length} 个锚点 | 跳过 ${parsed.skipped} 行`);
-    console.log('# 锚点 = user / assistant 消息。用 --until <n> 或 --until "HH:MM" 分叉。');
+    console.log('# 锚点 = user / assistant 消息 用 --until <n> 或 --until "HH:MM" 分叉');
     for (const anchor of anchors.slice(0, max)) console.log(describeAnchor(anchor));
-    if (anchors.length > max) console.log(`…（还有 ${anchors.length - max} 个锚点，用 --max 调大）`);
+    if (anchors.length > max) console.log(` 还有 ${anchors.length - max} 个锚点 用 --max 调大`);
     return 0;
   }
 
   const spec = args.until;
   if (spec === undefined) {
-    console.error('需要 --until 指定分叉点；先用 --points 看锚点编号');
+    console.error('需要 --until 指定分叉点 先用 --points 看锚点编号');
     return 1;
   }
 
@@ -373,12 +373,12 @@ function main() {
       skipped: plan.skipped,
     }, null, 2));
   } else {
-    console.log(`分叉点 #${plan.anchor.n}（${clockOf(plan.anchor.timestamp)}，${plan.anchor.role}）`);
-    console.log(`保留 ${plan.keep} 条消息 / ${plan.keptRecords} 条记录；丢弃 ${plan.drop} 条消息 / ${plan.droppedRecords} 条记录`);
-    if (plan.drop === 0) console.log('注意：分叉点在会话末尾，这等于整会话复制。');
+    console.log(`分叉点 #${plan.anchor.n} ${clockOf(plan.anchor.timestamp)} ${plan.anchor.role}`);
+    console.log(`保留 ${plan.keep} 条消息 / ${plan.keptRecords} 条记录 丢弃 ${plan.drop} 条消息 / ${plan.droppedRecords} 条记录`);
+    if (plan.drop === 0) console.log('注意 分叉点在会话末尾 这等于整会话复制');
   }
   if (out) {
-    if (args['dry-run']) console.log(`（--dry-run，未写入 ${out}）`);
+    if (args['dry-run']) console.log(` --dry-run 未写入 ${out}`);
     else {
       fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
       fs.writeFileSync(out, plan.text, 'utf8');

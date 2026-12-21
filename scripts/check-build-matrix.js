@@ -149,7 +149,7 @@ function checkBuildMatrix(options = {}) {
   if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
-  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js', 'renderer-api-bridge.js', 'rotation-plan.js']) {
+  for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js', 'renderer-api-bridge.js']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 ${required}`);
   }
   for (const entry of ['daemon.js', 'inject.js', 'update-service.js']) {
@@ -173,7 +173,7 @@ function checkBuildMatrix(options = {}) {
     errors.push('发布流程必须按通配符上传全部 Setup/Portable');
   }
   // macOS/Linux 必须真的进发布流水线，不能只在本地脚本里存在。
-  for (const marker of ['build-linux-deb.sh', 'build-mac-dmg.sh', 'ubuntu-latest', 'macos-latest']) {
+  for (const marker of ['build-linux-deb.sh', 'build-mac-dmg.sh', 'ubuntu-latest', 'macos-15-intel']) {
     if (!workflow.includes(marker)) errors.push(`发布流程缺少 ${marker}`);
   }
   for (const marker of ['*.deb', '*.dmg']) {

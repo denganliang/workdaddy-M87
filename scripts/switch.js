@@ -21,7 +21,7 @@ try {
       ok: true,
       uid: acct.uid,
       nickname: acct.nickname,
-      hint: '切换成功，请重启 WorkBuddy 使新账号生效',
+      hint: '切换成功 请重启 WorkBuddy 使新账号生效',
     })
   );
   process.exit(0);

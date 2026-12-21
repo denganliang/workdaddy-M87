@@ -41,6 +41,9 @@ const {
   parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsPath,
+  sameWindowsInstall,
+  isForeignProductInstall,
+  sameWindowsInstallPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
@@ -429,6 +432,32 @@ async function configureCdpPort() {
   throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 ' + PROFILE.name);
 }
 
+// 固定端口被「运行中但没有 CDP」的旧实例占着时，configureCdpPort() 只能退到系统动态端口，
+// 而端口探测发生在结束旧实例之前（顺序不能反：先确认已有 CDP 才能幂等跳过重启）。旧实例
+// 被杀掉后固定端口立刻空出来，此时不回探就会整轮挂在随机端口上：真机 2026-12-12 的
+// CodeDaddy 就是这样落到 49712，cdp-port.json 被写成随机值，端口契约与外部排障全部失真。
+// 这里只回收「固定候选里的端口」，动态端口自身不参与，避免又把随机端口选回来。
+async function reclaimFixedCdpPort() {
+  if (!CDP_PORT_DYNAMIC) return false;
+  const dynamicPort = CDP_PORT;
+  const fixedPorts = cdpPortCandidates().filter((port) => port !== dynamicPort);
+  // 结束进程后 socket 释放有毫秒级延迟，bind 探针首次失败很常见，给共 3 秒的回收窗口。
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    for (const port of fixedPorts) {
+      if (!(await isLocalPortAvailable(port))) continue;
+      CDP_PORT = port;
+      CDP_PORT_DYNAMIC = false;
+      process.env.WBSWITCH_CDP_PORT = String(port);
+      writeCdpPortFile(port);
+      log('旧实例退出后回收固定 CDP 端口: ' + port + '（放弃动态端口 ' + dynamicPort + '）');
+      return true;
+    }
+    await sleep(300);
+  }
+  log('固定 CDP 端口仍未释放，继续使用动态端口: ' + dynamicPort);
+  return false;
+}
+
 function strictPowerShellLines(cmd) {
   const utf8Command = '$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + cmd;
   const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Command], {
@@ -567,7 +596,9 @@ function workBuddyProcessEnumeration(binary = null) {
   );
   if (!binary) return enumeration;
   const verified = filterVerifiedWindowsProcesses(
-    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    // 官方安装版的实体进程是 versions/<版本>/WorkBuddy-app.exe，进程名白名单
+    // 必须始终传入，不能只留给 customTarget。
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   // 枚举本身不完整时不要先抛“安装目录不匹配”：交给 assertProcessEnumerationComplete
   // 给出统一的“无法确认客户端进程状态”提示。完整枚举下才检查目录归属。
@@ -765,14 +796,21 @@ function findWorkBuddy() {
   };
   const runningBin = selectRunningProfileBinary(
     [...PROFILE_BINARY_NAMES],
-    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process))
+    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process)),
+    // 国内版与国际版共用 WorkBuddy-app.exe 进程名：另一产品目录下的同名进程不能
+    // 被当成本产品的运行安装，否则启动器会用错目录去拉起或退出客户端。
+    { acceptBinary: (binary) => !isForeignProductInstall(binary, { profileId: PROFILE.id, profiles: PROFILES }) }
   );
-  const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  const envCandidate = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
+  // 显式指定也不能指向另一产品的安装：那样会拉起、退出错的客户端。
+  const envBin = envCandidate && !isForeignProductInstall(envCandidate, { profileId: PROFILE.id, profiles: PROFILES })
+    ? envCandidate : null;
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    // 官方安装版的启动桩与 versions/<版本>/ 实体进程属于同一次安装。
+    if (runningBin && !sameWindowsInstall(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，请先手动退出后重试');
     }
     return (wbBinaryCache = envBin);
@@ -781,6 +819,11 @@ function findWorkBuddy() {
   const discovered = [];
   const addCandidate = (candidate) => {
     const hit = tryFile(candidate);
+    // 扫描根包含另一产品的安装目录，同名实体进程要按安装归属排除。
+    if (hit && isForeignProductInstall(hit, { profileId: PROFILE.id, profiles: PROFILES })) {
+      log('[target] 忽略另一产品安装目录下的同名程序: ' + hit);
+      return;
+    }
     if (hit) discovered.push(hit);
   };
   addCandidate(PROFILE.appPath);
@@ -1669,7 +1712,7 @@ function findWorkBuddyNative() {
       if (!PROFILE_BINARY_NAMES.has(path.win32.basename(item.path).toLowerCase())) continue;
       if (PROFILE.kind === 'codebuddy' && !isCodeBuddyBinary(item.path,PROFILE.id)) continue;
       if (PROFILE.configuredTarget &&
-          !sameWindowsPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
+          !sameWindowsInstallPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
       summary.validCandidateCount += 1;
       summary.selectedSource = item.source;
       summary.completed = true;
@@ -1861,6 +1904,7 @@ async function waitForWorkBuddyCdpNative(binary) {
   });
   let restartedAfterHandoff = false;
   let retriedAfterUpdate = false;
+  let retriedAfterAbnormalExit = false;
   let installationChanged = false;
   let launchInstallation = null;
   let launchStartedAt = 0;
@@ -1920,6 +1964,20 @@ async function waitForWorkBuddyCdpNative(binary) {
         start();
         continue;
       }
+      // 客户端偶尔在原生初始化阶段就带着异常码秒退（典型是 STATUS_BREAKPOINT
+      // 0x80000003），同 profile 也没有残留进程：多见于上一次会话留下的单实例锁
+      // 或用户目录锁竞争，重试一次通常就能起来。直接把异常抛给用户会让一次偶发
+      // 变成「产品坏了」的错觉，所以这里再给一次机会，但仍只重试一次。
+      if (!retriedAfterAbnormalExit) {
+        retriedAfterAbnormalExit = true;
+        const code = Number.isInteger(nativeLaunchState && nativeLaunchState.exitCode)
+          ? '0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')
+          : String((nativeLaunchState && nativeLaunchState.errorCode) || 'unknown');
+        log('WorkBuddy 启动进程异常退出（' + code + '）且无残留进程，重试一次');
+        await sleep(1500);
+        start();
+        continue;
+      }
       const error = new Error(PROFILE.name + ' 启动进程异常退出' +
         (nativeLaunchState.errorCode ? '（' + nativeLaunchState.errorCode + '）' : '（退出码 ' + nativeLaunchState.exitCode + ' / 0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0') + '）'));
       error.exitCode = 14;
@@ -1954,14 +2012,29 @@ function nativeStartupExitCode(error) {
   return error && [11, 12, 13, 14, 15].includes(error.exitCode) ? error.exitCode : 4;
 }
 
+// 原生入口拉起 daemon 用的 node。内置运行时是构建产物（scripts/runtime/ 被
+// .gitignore 忽略，只有打包时才生成），源码树里必然没有；此时沿用启动本脚本的
+// 运行时（Go 启动器已按托管运行时/PATH 兜底选过）。发布包没有 .git，行为不变。
+function resolveSpawnNode() {
+  const bundled = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
+  if (fs.existsSync(bundled)) return bundled;
+  if (!fs.existsSync(path.join(WORKDADDY_APP_DIR, '.git'))) return '';
+  return process.execPath;
+}
+
 async function nativeStartupMain() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
-  const nodeBin = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
-  if (!fs.existsSync(nodeBin)) throw new Error('安装文件不完整：缺少内置 Node.js');
+  const nodeBin = resolveSpawnNode();
+  if (!nodeBin) throw new Error('未找到 Node 运行时');
+  if (nodeBin !== path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe')) log('未找到内置 Node.js，改用当前运行时: ' + nodeBin);
 
   await configureCdpPort();
   await configureUiPort();
+  // 先拉起后台 daemon 再探测客户端，与旧版入口的顺序保持一致：CI 冒烟环境
+  // 没有安装 WorkBuddy/CodeBuddy，仍应能通过 /api/status 验证便携包的后台服务；
+  // 早期把客户端探测放在前面，会让无客户端环境下 daemon 根本没启动就报错退出。
+  await ensureDaemonNative(nodeBin);
   let wb = null;
   if (!(await isWorkBuddyCdp())) {
     // 首次启动需要在同步的 findWorkBuddyNative 中做注册表/常见目录探测（兜底还有全盘扫描），
@@ -1978,7 +2051,6 @@ async function nativeStartupMain() {
       throw error;
     }
   }
-  await ensureDaemonNative(nodeBin);
 
   if (await isWorkBuddyCdp()) {
     await injectNowOrPending();
@@ -2009,6 +2081,9 @@ async function nativeStartupMain() {
       await stopNativeWorkBuddy();
       await sleep(1000);
     }
+    // 端口探测早于这里，旧实例占着的固定端口当时只能判为不可用而退到动态端口；
+    // 现在旧实例已退出，回探一次把 profile 的固定端口要回来。
+    await reclaimFixedCdpPort();
   }
 
   const ok = await waitForWorkBuddyCdpNative(wb);
@@ -2113,7 +2188,6 @@ if (require.main === module && process.argv.includes('--discover')) {
     return;
   }
 
-  log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
   console.log('正在以调试模式重启 ' + PROFILE.name + '（约几秒）...');
   showWindowsNotification(WBS_BRAND, '正在打开 ' + WBS_BRAND + '，请稍等…');
 
@@ -2121,6 +2195,9 @@ if (require.main === module && process.argv.includes('--discover')) {
   // 运行或 CIM 无法证明路径，quitWorkBuddy 会 fail closed，不再执行用户可写的 UAC 脚本。
   await quitWorkBuddy(wb);
   await sleep(1000);
+  // 旧实例退出后固定端口才空出来；回探一次，避免整轮落在随机端口上。
+  await reclaimFixedCdpPort();
+  log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
   const ok = await waitForWorkBuddyCdp(wb);
   if (ok) {
     await sleep(1500);

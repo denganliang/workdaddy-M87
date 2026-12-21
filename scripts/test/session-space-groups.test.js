@@ -76,7 +76,7 @@ test('会话接口附带空间名，前端按空间分组并沿用官方排序',
   // 官方空间读取失败只能退回 cwd 分组，不能影响会话列表本身。
   assert.match(daemon, /buildSpaceIndex\(spaces, folders\)/);
   assert.match(daemon, /emptySpaceIndex\(\)/);
-  assert.match(daemon, /读取官方空间信息失败，按工作目录分组/);
+  assert.match(daemon, /读取官方空间信息失败 按工作目录分组/);
 
   const inject = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
   // 分组键用 spaceId，标题用 spaceName，而不是目录最后一段。
@@ -86,8 +86,8 @@ test('会话接口附带空间名，前端按空间分组并沿用官方排序',
   assert.match(inject, /spaceName: String\(s\.spaceName \|\| ''\)\.trim\(\)/);
   assert.match(inject, /var groupLabel = group\.spaceName \|\| shortWs\(group\.cwd\)/);
   assert.match(inject, /esc\(groupLabel\)/);
-  // 置顶空间优先、其次用后端下发的 spaces 顺序；旧数据保持原顺序排后面。
-  assert.match(inject, /ga\.spacePinned \? 0 : 1/);
+  // 置顶空间优先，其余按组内最近活动时间从新到旧；时间相同才用后端下发的 spaces 顺序。
+  assert.match(inject, /ga\.spacePinned \? 0 : \(\(ga\.latest \|\| 0\) > 0 \? 1 : 2\)/);
   assert.match(inject, /spaceRank\[ga\.spaceId\]/);
   // 勾选整组与展开都必须用同一把键，否则会选中别的分组。
   assert.equal((inject.match(/return sessionGroupKeyUI\(s\) === w2?;/g) || []).length, 2);
@@ -129,7 +129,7 @@ test('没有会话的官方空间也要下发给面板（空分组也列出）',
   // 空间表被改写（合并重复工作区 / 账号归属迁移）后必须立刻作废索引，否则
   // 15 秒内下发的 spaces 仍带旧 user_id / 旧排序，当前账号的空组会被滤掉。
   assert.match(daemon, /function invalidateSpaceIndexCache\(\)/);
-  assert.equal((daemon.match(/invalidateSpaceIndexCache\(\);/g) || []).length, 2);
+  assert.equal((daemon.match(/invalidateSpaceIndexCache\(\);/g) || []).length, 4, '归属迁移、空间去重、去重中断补回、工作区置顶状态写入四条写路径都要作废空间索引');
   // 数据库被临时占用时保留最近一次可用索引（最多 5 分钟），不要立刻退化成 cwd。
   assert.match(daemon, /const SPACE_INDEX_STALE_MAX_MS = 5 \* 60 \* 1000;/);
   assert.match(daemon, /const keepPrevious = previous && previous\.supported/);
@@ -189,8 +189,11 @@ function renderSessionsInSandbox(sessions, spaceRows, stateExtra) {
     // 全部来自上面的真实切片。
     esc: escapeHtml,
     escAttr: escapeHtml,
+    // 组头文案走 sessTr：沙箱里按原字返回，中文键本身就是期望输出。
+    sessTr: function (value) { return value; },
     fmtHumanTime: function () { return '刚刚'; },
     sessionCopySizeText: function () { return '1 KB'; },
+    EXPORT_ICON: '<svg class="wbs-sess-export-icon" aria-hidden="true"></svg>',
     sessionCopyCountText: function (n) { return String(n); },
     shortWs: function (w) { const parts = String(w || '').split(/[\\/]/); return parts[parts.length - 1] || ''; },
     updateAutoCopyAllButton: function () {},
@@ -259,7 +262,7 @@ test('共享池「归属其他账号」提示优先于空分组', () => {
   assert.doesNotMatch(html, /该空间还没有会话/);
 });
 
-test('sort_order 相同时严格按后端下发的空间顺序，空组与有会话组混排', () => {
+test('最近使用的组排在前面，活动时间相同才按后端空间顺序', () => {
   const { html } = renderSessionsInSandbox([
     { id: 's1', user_id: 'uid-a', title: '会话一', cwd: 'E:\\has', spaceId: 'space-has', spaceName: '有会话', spaceOrder: 0, spacePinned: false, totalBytes: 10, last_activity_at: 1 },
   ], [
@@ -267,8 +270,31 @@ test('sort_order 相同时严格按后端下发的空间顺序，空组与有会
     { id: 'space-has', uid: 'uid-a', name: '有会话', order: 0, pinned: false, path: 'E:\\has', sessionCount: 1 },
     { id: 'space-empty-second', uid: 'uid-a', name: '空二', order: 0, pinned: false, path: 'E:\\b', sessionCount: 0 },
   ]);
+  const active = html.indexOf('有会话');
   const first = html.indexOf('空一');
-  const middle = html.indexOf('有会话');
   const last = html.indexOf('空二');
-  assert.ok(first >= 0 && middle > first && last > middle, '同 sort_order 必须沿用后端顺序：' + html.slice(0, 200));
+  // 有序会活动的组在最上面；两个空组没有活动时间，按后端顺序排在后面。
+  assert.ok(active >= 0 && first > active && last > first, '按最近活动倒序，空组垫底：' + html.slice(0, 200));
+});
+
+test('任务组按最近活动参与排序，不固定钉在列表顶部', () => {
+  const spaceRows = [
+    { id: 'space-work', uid: 'uid-a', name: 'WorkDaddy', order: 1, pinned: false, path: 'E:\\WorkDaddy', sessionCount: 1 },
+  ];
+  const workSession = { id: 's1', user_id: 'uid-a', title: '刚用过的会话', cwd: 'E:\\WorkDaddy', spaceId: 'space-work', spaceName: 'WorkDaddy', spaceOrder: 1, spacePinned: false, totalBytes: 10, last_activity_at: 900 };
+  // 任务组是「没有工作区的会话」，不是空间；它必须先和其他组排队，
+  // 否则固定在最上面就会把刚用过的空间挤下去。
+  const older = renderSessionsInSandbox([
+    { id: 'task-1', user_id: 'uid-a', title: '旧的一次性任务', is_playground: 1, totalBytes: 10, last_activity_at: 100 },
+    workSession,
+  ], spaceRows);
+  assert.ok(older.html.indexOf('刚用过的会话') >= 0 && older.html.indexOf('wbs-sess-tasks') > older.html.indexOf('刚用过的会话'),
+    '任务组比空间旧时必须排在空间后面：' + older.html.slice(0, 240));
+
+  const newer = renderSessionsInSandbox([
+    { id: 'task-1', user_id: 'uid-a', title: '刚跑过的一次性任务', is_playground: 1, totalBytes: 10, last_activity_at: 990 },
+    workSession,
+  ], spaceRows);
+  assert.ok(newer.html.indexOf('wbs-sess-tasks') >= 0 && newer.html.indexOf('wbs-sess-tasks') < newer.html.indexOf('刚用过的会话'),
+    '任务组比空间新时必须排在空间前面：' + newer.html.slice(0, 240));
 });

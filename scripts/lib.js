@@ -13,6 +13,7 @@
 'use strict';
 
 const { accountIdentity } = require('./account-identity');
+const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -441,7 +442,7 @@ function wdCompatStaticKey() {
   }
   WD_COMPAT.keyFailAt = Date.now();
   WD_COMPAT.keyFailReason = lastErr;
-  wdCompatLog(`取钥失败（60s 后重试）: ${lastErr}`);
+  wdCompatLog(`取钥失败 60s 后重试 : ${lastErr}`);
   throw new Error(lastErr);
 }
 
@@ -467,16 +468,16 @@ function wdCompatRotateKeyOnDecryptFailure() {
   try {
     wdCompatStaticKey();
   } catch (e) {
-    wdCompatLog(`重新取钥失败，按未解密降级: ${String(e.message || e).slice(0, 120)}`);
+    wdCompatLog(`重新取钥失败 按未解密降级: ${String(e.message || e).slice(0, 120)}`);
     return false;
   }
   if (WD_COMPAT.keyFingerprint === previous) {
     WD_COMPAT.keyMismatchAt = Date.now();
-    wdCompatLog('密钥与登录文件信封不匹配（客户端可能更换了 at-rest 密钥），5 分钟内不再重试取钥');
+    wdCompatLog('密钥与登录文件信封不匹配 客户端可能更换了 at-rest 密钥 5 分钟内不再重试取钥');
     return false;
   }
   WD_COMPAT.lastRotationAt = Date.now();
-  wdCompatLog('检测到 at-rest 密钥轮换，已重新取钥并重试解密');
+  wdCompatLog('检测到 at-rest 密钥轮换 已重新取钥并重试解密');
   return true;
 }
 
@@ -1088,305 +1089,16 @@ function metaFile(dataDir) {
   return path.join(dataDir, 'meta.json');
 }
 
-function workbuddyModelsFile() {
-  return ACTIVE_PROFILE.modelsFile || path.join(os.homedir(), '.workbuddy', 'models.json');
-}
-
-function isManagedProfileDataDir(dataDir) {
-  const root = path.resolve(sharedDataDir());
-  const current = path.resolve(dataDir || '');
-  return current === root || current.startsWith(root + path.sep + 'profiles' + path.sep);
-}
-
-function migrateLegacyModelBackups(dataDir) {
-  if (!isManagedProfileDataDir(dataDir)) return;
-  const root = sharedDataDir();
-  const target = path.join(root, 'models');
-  const marker = path.join(target, '.legacy-migrated-v1');
-  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  // 迁移只允许发生一次。旧 profile 目录保留作兼容/恢复，但不能在用户删除
-  // 共享备份后再次把同一个文件复制回来。
-  if (fs.existsSync(marker)) return;
-  let profileDirs = [];
-  try { profileDirs = fs.readdirSync(path.join(root, 'profiles'), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(root, 'profiles', entry.name, 'models')); } catch (_) {}
-  for (const source of profileDirs) {
-    let names = [];
-    try { names = fs.readdirSync(source).filter((name) => /^[A-Za-z0-9_-]{8,100}\.json$/.test(name)); } catch (_) { continue; }
-    for (const name of names) {
-      const from = path.join(source, name);
-      const to = path.join(target, name);
-      if (fs.existsSync(to)) continue;
-      try { fs.copyFileSync(from, to); fs.chmodSync(to, 0o600); } catch (_) {}
-    }
-  }
-  try {
-    fs.writeFileSync(marker, JSON.stringify({ version: 1, migratedAt: new Date().toISOString(), deleted: [] }) + '\n', { mode: 0o600 });
-    fs.chmodSync(marker, 0o600);
-  } catch (_) {}
-}
-
-function modelBackupsDir(dataDir) {
-  if (isManagedProfileDataDir(dataDir)) {
-    migrateLegacyModelBackups(dataDir);
-    return path.join(sharedDataDir(), 'models');
-  }
-  return path.join(dataDir, 'models');
-}
-
-function maskApiKey(apiKey) {
-  const value = String(apiKey || '');
-  if (!value) return '';
-  if (value.length <= 8) return '••••••';
-  const prefix = value.slice(0, Math.min(3, value.length - 4));
-  const suffix = value.slice(-4);
-  const middleLength = Math.max(1, value.length - prefix.length - suffix.length);
-  return `${prefix}${'•'.repeat(middleLength)}${suffix}`;
-}
-
-// 模型列表摘要。默认脱敏 apiKey；UI 需要明文展示（模型页 cell / 编辑弹窗）时传 { revealKey: true }。
-function sanitizeModel(model, opts) {
-  const value = model && typeof model === 'object' && !Array.isArray(model) ? model : {};
-  const revealKey = !!(opts && opts.revealKey);
-  return {
-    id: String(value.id || value.name || ''),
-    name: String(value.name || value.id || ''),
-    vendor: String(value.vendor || ''),
-    url: String(value.url || '').split('?')[0].split('#')[0],
-    apiKey: revealKey ? String(value.apiKey || '') : maskApiKey(value.apiKey),
-    supportsToolCall: !!value.supportsToolCall,
-    supportsImages: !!value.supportsImages,
-    supportsReasoning: !!value.supportsReasoning,
-  };
-}
 
 function checkinDisplayValue(record, today) {
   if (!record || !today || record.date !== today || !record.ok || record.inactive) return null;
   return { ok: true, already: !!record.already, code: record.code, message: record.message };
 }
 
-function readModelsFile(file = workbuddyModelsFile()) {
-  // 文件不存在视为"还没有模型"，返回空列表而不是抛错——模型页应显示
-  // "当前还未添加模型"占位，而不是"当前模型加载失败: 未找到模型配置文件"。
-  if (!fs.existsSync(file)) return { file, format: 'array', models: [] };
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    throw new Error(`模型配置文件不是有效 JSON: ${e.message}`);
-  }
-  if (Array.isArray(parsed)) return { file, format: 'array', models: parsed };
-  if (parsed && typeof parsed === 'object' && Array.isArray(parsed.models)) {
-    return { file, format: 'object', models: parsed.models, wrapper: parsed };
-  }
-  throw new Error('模型配置文件格式不受支持：应为数组或包含 models 数组的对象');
-}
-
-function writeModelsFile(parsed, models) {
-  const output = parsed.format === 'array' ? models : Object.assign({}, parsed.wrapper, { models });
-  const file = parsed.file;
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  let mode = 0o600;
-  try { mode = fs.statSync(file).mode & 0o777; } catch (_) {}
-  const tmp = `${file}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(output, null, 2) + '\n', { mode });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, mode); } catch (_) {}
-}
-
-function modelBackupPath(dataDir, backupId) {
-  const id = String(backupId || '');
-  if (!/^[A-Za-z0-9_-]{8,100}$/.test(id)) throw new Error('非法模型备份标识');
-  return path.join(modelBackupsDir(dataDir), `${id}.json`);
-}
-
-function readModelBackup(dataDir, backupId) {
-  const file = modelBackupPath(dataDir, backupId);
-  if (!fs.existsSync(file)) throw new Error('模型备份不存在');
-  let record;
-  try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`模型备份损坏: ${e.message}`); }
-  if (!record || record.schema !== 1 || !record.model || typeof record.model !== 'object' || Array.isArray(record.model)) {
-    throw new Error('模型备份格式不受支持');
-  }
-  return { file, record };
-}
-
-function listModelBackups(dataDir) {
-  const dir = modelBackupsDir(dataDir);
-  let names = [];
-  try { names = fs.readdirSync(dir).filter((name) => /^[A-Za-z0-9_-]{8,100}\.json$/.test(name)); } catch (_) {}
-  const records = [];
-  for (const name of names) {
-    const backupId = name.slice(0, -5);
-    try {
-      const { record } = readModelBackup(dataDir, backupId);
-      const model = record.model;
-      const id = typeof model.id === 'string' ? model.id.trim() : '';
-      const summary = sanitizeModel(model, { revealKey: true });
-      records.push({ backupId, createdAt: record.createdAt || null, ...summary, id });
-    } catch (_) {
-      // Ignore damaged files in the list; an explicit enable/delete still reports an error.
-    }
-  }
-  records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-  const groups = new Map();
-  for (const record of records) {
-    // 分组严格依据原始模型配置的 id（模型名），不能使用用户自定义 name。
-    const key = record.id || '(未命名模型)';
-    if (!groups.has(key)) groups.set(key, { id: key, items: [] });
-    groups.get(key).items.push(record);
-  }
-  return Array.from(groups.values());
-}
-
-function listOfficialModels(file = workbuddyModelsFile()) {
-  const parsed = readModelsFile(file);
-  return parsed.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true })));
-}
-
-function readOfficialModel(file = workbuddyModelsFile(), index) {
-  const parsed = readModelsFile(file);
-  const position = Number(index);
-  if (!Number.isInteger(position) || position < 0 || position >= parsed.models.length) throw new Error('模型索引无效');
-  const model = parsed.models[position];
-  if (!model || typeof model !== 'object' || Array.isArray(model)) throw new Error('模型配置无效');
-  return model;
-}
-
-function deleteOfficialModels(file = workbuddyModelsFile(), indexes) {
-  const parsed = readModelsFile(file);
-  const positions = Array.isArray(indexes)
-    ? Array.from(new Set(indexes.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value >= 0 && value < parsed.models.length)))
-    : [];
-  if (!positions.length) throw new Error('未选择当前模型');
-  const selected = new Set(positions);
-  const next = parsed.models.filter((_, index) => !selected.has(index));
-  writeModelsFile(parsed, next);
-  return { deleted: positions.length, official: next.map((model, index) => Object.assign({ index }, sanitizeModel(model))) };
-}
-
-function backupOfficialModel(dataDir, index, modelsFile = workbuddyModelsFile()) {
-  const parsed = readModelsFile(modelsFile);
-  const position = Number(index);
-  if (!Number.isInteger(position) || position < 0 || position >= parsed.models.length) throw new Error('模型索引无效');
-  const model = parsed.models[position];
-  if (!model || typeof model !== 'object' || Array.isArray(model)) throw new Error('模型配置无效');
-  const backupId = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
-  fs.mkdirSync(modelBackupsDir(dataDir), { recursive: true, mode: 0o700 });
-  const file = modelBackupPath(dataDir, backupId);
-  fs.writeFileSync(file, JSON.stringify({ schema: 1, backupId, createdAt, model }, null, 2) + '\n', { mode: 0o600 });
-  return { backupId, createdAt, ...sanitizeModel(model) };
-}
-
-function writeModelBackup(dataDir, record) {
-  fs.mkdirSync(modelBackupsDir(dataDir), { recursive: true, mode: 0o700 });
-  const file = modelBackupPath(dataDir, record.backupId);
-  const tmp = `${file}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch (_) {}
-}
-
-function copyModelBackup(dataDir, backupId) {
-  const { record } = readModelBackup(dataDir, backupId);
-  const copied = Object.assign({}, record, {
-    backupId: crypto.randomUUID(),
-    createdAt: new Date().toISOString(),
-    model: Object.assign({}, record.model),
-  });
-  writeModelBackup(dataDir, copied);
-  return { backupId: copied.backupId, createdAt: copied.createdAt, ...sanitizeModel(copied.model) };
-}
-
-function editModelBackup(dataDir, backupId, patch) {
-  const { record } = readModelBackup(dataDir, backupId);
-  const input = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
-  const model = Object.assign({}, record.model);
-  // 模型名对应配置里的 id（例如 deepseek-v4-flash），name 是用户自定义的显示名称；两者都允许编辑。
-  for (const field of ['id', 'name', 'url', 'apiKey']) {
-    if (!Object.prototype.hasOwnProperty.call(input, field)) continue;
-    if (typeof input[field] !== 'string' || input[field].length > 20000) throw new Error(`模型${field}格式无效`);
-    model[field] = input[field];
-  }
-  const modelId = String(model.id || model.name || '').trim();
-  if (!modelId) throw new Error('模型备份缺少 id/name，无法保存');
-  model.id = modelId;
-  if (!String(model.name || '').trim()) model.name = modelId;
-  const updated = Object.assign({}, record, { model });
-  writeModelBackup(dataDir, updated);
-  return { backupId: updated.backupId, createdAt: updated.createdAt || null, ...sanitizeModel(model) };
-}
-
-function deleteModelBackups(dataDir, backupIds) {
-  const ids = Array.isArray(backupIds) ? backupIds : [];
-  let deleted = 0;
-  const removed = [];
-  for (const id of ids) {
-    try {
-      const file = modelBackupPath(dataDir, id);
-      if (fs.existsSync(file)) { fs.unlinkSync(file); deleted++; removed.push(String(id)); }
-    } catch (_) {}
-  }
-  if (removed.length && isManagedProfileDataDir(dataDir)) {
-    const marker = path.join(sharedDataDir(), 'models', '.legacy-migrated-v1');
-    try {
-      const state = JSON.parse(fs.readFileSync(marker, 'utf8'));
-      const deletedIds = new Set(Array.isArray(state.deleted) ? state.deleted : []);
-      removed.forEach((id) => deletedIds.add(id));
-      fs.writeFileSync(marker, JSON.stringify(Object.assign({}, state, { deleted: Array.from(deletedIds) })) + '\n', { mode: 0o600 });
-      fs.chmodSync(marker, 0o600);
-    } catch (_) {}
-  }
-  return deleted;
-}
-
-function enableModelBackup(dataDir, backupId, file = workbuddyModelsFile()) {
-  const { record } = readModelBackup(dataDir, backupId);
-  const modelId = String(record.model.id || record.model.name || '').trim();
-  if (!modelId) throw new Error('模型备份缺少 id/name，无法启用');
-  const parsed = readModelsFile(file);
-  const models = parsed.models.slice();
-  const first = models.findIndex((model) => String(model && (model.id || model.name) || '') === modelId);
-  const next = [];
-  let inserted = false;
-  for (const model of models) {
-    const id = String(model && (model.id || model.name) || '');
-    if (id === modelId) {
-      if (!inserted) { next.push(record.model); inserted = true; }
-    } else next.push(model);
-  }
-  if (!inserted) next.push(record.model);
-  writeModelsFile(parsed, next);
-  return { backupId, id: modelId, replaced: first >= 0, ...sanitizeModel(record.model) };
-}
-
-function modelImportName(model) {
-  return String(model && (model.name || model.id) || '').trim();
-}
-
-function importModels(targetFile, sourceFile) {
-  const target = readModelsFile(targetFile);
-  const source = readModelsFile(sourceFile);
-  if (path.resolve(target.file) === path.resolve(source.file)) throw new Error('不能从当前客户端导入模型');
-  const existing = new Set(target.models.map(modelImportName).filter(Boolean));
-  const imported = [];
-  const skipped = [];
-  for (const model of source.models) {
-    if (!model || typeof model !== 'object' || Array.isArray(model)) continue;
-    const name = modelImportName(model);
-    if (!name || existing.has(name)) { if (name) skipped.push(name); continue; }
-    target.models.push(model);
-    existing.add(name);
-    imported.push(name);
-  }
-  if (imported.length) writeModelsFile(target, target.models);
-  return { imported, skipped, official: target.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true }))) };
-}
 
 function metaIntegrityError(file, error, detail) {
   const wrapped = new Error(
-    detail + '：' + file + '。请先备份并修复或恢复该文件；WorkDaddy 已停止本次操作，未覆盖原文件。'
+    detail + ' ' + file + ' 请先备份并修复或恢复该文件 WorkDaddy 已停止本次操作 未覆盖原文件'
   );
   wrapped.code = error && error.code ? error.code : 'EINVALIDMETA';
   wrapped.path = file;
@@ -1418,15 +1130,112 @@ function readMeta(dataDir) {
   return meta;
 }
 
-function writeMeta(dataDir, meta) {
+// meta.json 是整个应用的中枢配置。断电后若主文件损坏但备份目录里还有一份
+// 可解析的 meta，启动时自动把它恢复回来，避免用户卡在「元数据损坏」走不动。
+// 损坏的原文件先原样留存为 .corrupt-<时间戳>，不覆盖任何证据。
+function metaLastGoodFile(dataDir) {
+  return path.join(dataDir, 'meta.json.last-good');
+}
+
+// 区分「不存在 / 读不了（权限、I/O）/ 能读但内容损坏 / 有效」：只有内容损坏
+// 才允许用备份恢复覆盖，权限或 I/O 错误必须原样保留文件并如实返回原因。
+function inspectMetaCandidate(file) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return { exists: false, readable: false, valid: false, mtimeMs: 0, errorCode: '' };
+    }
+    return { exists: true, readable: false, valid: false, mtimeMs: 0, errorCode: (error && error.code) || 'EIO' };
+  }
+  const mtimeMs = Number(stat && stat.mtimeMs) || 0;
+  if (!stat || !stat.isFile()) {
+    return { exists: true, readable: false, valid: false, mtimeMs, errorCode: 'EINVAL' };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    return { exists: true, readable: false, valid: false, mtimeMs, errorCode: (error && error.code) || 'EIO' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_) {
+    return { exists: true, readable: true, valid: false, mtimeMs, errorCode: '' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { exists: true, readable: true, valid: false, mtimeMs, errorCode: '' };
+  }
+  if (!parsed.accounts || typeof parsed.accounts !== 'object' || Array.isArray(parsed.accounts)) {
+    return { exists: true, readable: true, valid: false, mtimeMs, errorCode: '' };
+  }
+  return { exists: true, readable: true, valid: true, raw, meta: parsed, mtimeMs, errorCode: '' };
+}
+
+function recoverCorruptMetaFromBackup(dataDir) {
+  const mf = metaFile(dataDir);
+  const current = inspectMetaCandidate(mf);
+  if (!current.exists) return { recovered: false, reason: 'missing' };
+  if (!current.readable) return { recovered: false, reason: 'unreadable', code: current.errorCode || '' };
+  if (current.valid) return { recovered: false, reason: 'valid' };
+  // 候选按 mtime 取最新；同样新时保持原有优先级（共享池备份在后备 last-good 之前）。
+  const candidates = [
+    path.join(dataDir, 'shared-pool-backup', 'meta.json'),
+    metaLastGoodFile(dataDir),
+  ];
+  const validCandidates = [];
+  candidates.forEach((file, index) => {
+    const info = inspectMetaCandidate(file);
+    if (info.valid) validCandidates.push({ file, index, raw: info.raw, mtimeMs: info.mtimeMs });
+  });
+  validCandidates.sort((left, right) => (right.mtimeMs - left.mtimeMs) || (left.index - right.index));
+  const chosen = validCandidates[0];
+  if (!chosen) return { recovered: false, reason: 'no-valid-backup' };
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '');
+  const corruptCopy = mf + '.corrupt-' + stamp;
+  try { fs.copyFileSync(mf, corruptCopy); } catch (_) {}
+  replaceFileWithRetry(mf, chosen.raw, 0o600);
+  try { fs.chmodSync(mf, 0o600); } catch (_) {}
+  try {
+    const lastGood = metaLastGoodFile(dataDir);
+    if (path.resolve(chosen.file) !== path.resolve(lastGood)) {
+      fs.copyFileSync(mf, lastGood);
+      try { fs.chmodSync(lastGood, 0o600); } catch (_) {}
+    }
+  } catch (_) {}
+  invalidateAutoCopyConfigCache(dataDir);
+  return { recovered: true, from: chosen.file, corruptCopy };
+}
+
+// autoCopy 配置的指纹缓存挂在 writeMeta 之后失效：mtime+size 在粗粒度文件系统
+// （exFAT/SMB 常见 10ms~2s）上可能两次写完全相同，缓存会一直返回旧值。
+// 用钩子而不是直接引用缓存变量，避免 writeMeta 依赖后面才声明的 const。
+let invalidateAutoCopyConfigCacheHook = null;
+
+function writeMeta(dataDir, meta, options) {
   // 即使调用方绕过 readMeta，也不能用新内容静默覆盖损坏或不可读的元数据。
-  readMeta(dataDir);
+  // 同一同步调用栈内刚 readMeta 成功并持有解析结果的读改写路径（如
+  // mutateAutoCopyConfig）可传 { verified: true } 跳过二次解析；其余直接写入
+  // 必须继续校验，损坏或不可读时抛错且不覆盖原文件。
+  const verified = !!(options && options.verified === true);
+  if (!verified) readMeta(dataDir);
   ensureDirs(dataDir);
   const mf = metaFile(dataDir);
-  const tmp = `${mf}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, mf);
+  // 必须先 fsync 临时文件再 rename：否则断电/崩溃后 NTFS 可能留下
+  // 「文件名已就位、内容全是 NUL」的 meta.json，整个应用随之瘫痪。
+  replaceFileWithRetry(mf, JSON.stringify(meta, null, 2), 0o600);
   try { fs.chmodSync(mf, 0o600); } catch (_) {}
+  // 每次成功写入后刷新 last-good：下一次主文件损坏时能回到最近一份有效配置。
+  // 用 copy 而不是再走一次 rename，保持一次写盘只替换 meta.json 一次。
+  try {
+    const lastGood = metaLastGoodFile(dataDir);
+    fs.copyFileSync(mf, lastGood);
+    try { fs.chmodSync(lastGood, 0o600); } catch (_) {}
+  } catch (_) {}
+  // rename 成功之后才失效：写失败时磁盘仍是旧值，缓存也该保持旧值。
+  if (invalidateAutoCopyConfigCacheHook) invalidateAutoCopyConfigCacheHook(dataDir);
 }
 
 // ===== 共享会话池设置 =====
@@ -1460,11 +1269,42 @@ function readSharedSessionPool(dataDir) {
   return normalizeSharedSessionPool(meta.sharedSessionPool);
 }
 
-function writeSharedSessionPool(dataDir, patch) {
+function writeSharedSessionPool(dataDir, patch, options = {}) {
   const meta = readMeta(dataDir);
   const current = normalizeSharedSessionPool(meta.sharedSessionPool);
   const next = normalizeSharedSessionPool(Object.assign({}, current, patch || {}));
   meta.sharedSessionPool = next;
+  // 池开关与「关掉全量镜像」必须一次写盘：分两次写，崩在中间会得到
+  // 共享池未开启 + 同步档位已关，既不是旧值也不是新值，用户再点一次开启
+  // 就会在错误假设上重跑一遍备份与去重。
+  const autoCopy = options.autoCopy;
+  if (autoCopy && (autoCopy.mode !== undefined || autoCopy.allSessions !== undefined)) {
+    if (autoCopy.mode !== undefined && autoCopy.mode !== 'off' && autoCopy.mode !== 'session') {
+      throw new Error('无效的同步模式');
+    }
+    const config = ensureAutoCopyMeta(meta);
+    if (autoCopy.mode !== undefined) {
+      config.mode = autoCopy.mode;
+      config.modeChosen = true;
+    }
+    if (autoCopy.allSessions !== undefined) config.allSessions = autoCopy.allSessions === true;
+  }
+  // 开池时把「连接」一次清干净：池模式下所有账号共用一份，逐会话名单、工作区
+  // 目标、默认名单与显式断开标记都没有意义；留着会在关池后突然按旧名单复制。
+  // 所有 lineage 一并回到「已连接」，池里的语义就是全部会话连到全部账号，
+  // 不能留下几条 enabled:false 让图上看成「这条还没连」。与开关同一份 meta、
+  // 同一次写盘，崩在中间也不会留下「池开了、连接还在」。
+  if (options.resetConnections === true) {
+    const config = ensureAutoCopyMeta(meta);
+    config.targets.default = null;
+    config.targets.workspaces = {};
+    config.targets.sessions = {};
+    for (const lineage of Object.values(config.sessions)) {
+      if (!lineage || typeof lineage !== 'object') continue;
+      delete lineage.userDisabled;
+      lineage.enabled = true;
+    }
+  }
   writeMeta(dataDir, meta);
   return next;
 }
@@ -1480,6 +1320,35 @@ function canonicalWorkspace(cwd) {
   // Windows filesystem matching is case-insensitive, but this key is also
   // displayed to users and must retain WorkBuddy's original path spelling.
   return value;
+}
+
+// 匹配键统一小写：Windows 下 D:\Proj 与 d:\proj 是同一目录；写盘仍保留原拼写。
+function workspaceMatchKey(cwd) {
+  return canonicalWorkspace(cwd).toLowerCase();
+}
+
+// 动态对象键（会话 id/lineage/工作区键）禁止原型链保留名，避免写入时污染原型。
+function isUnsafeObjectKey(value) {
+  const key = String(value == null ? '' : value);
+  return key === '__proto__' || key === 'prototype' || key === 'constructor';
+}
+
+function hasOwnKey(object, key) {
+  return !!object && typeof object === 'object' && Object.prototype.hasOwnProperty.call(object, key);
+}
+
+// 在已有工作区键里按大小写不敏感查找实际存储拼写，查找/更新/删除共用同一口径。
+function findWorkspaceEntryKey(workspaces, workspace) {
+  if (!workspaces || typeof workspaces !== 'object' || Array.isArray(workspaces)) return '';
+  const canonical = canonicalWorkspace(workspace);
+  if (!canonical || isUnsafeObjectKey(canonical)) return '';
+  if (hasOwnKey(workspaces, canonical)) return canonical;
+  const matchKey = canonical.toLowerCase();
+  for (const key of Object.keys(workspaces)) {
+    if (isUnsafeObjectKey(key)) continue;
+    if (canonicalWorkspace(key).toLowerCase() === matchKey) return key;
+  }
+  return '';
 }
 
 // 官方 WorkBuddy 的「空间」（spaces 表）是会话分组的唯一来源：name 是侧边栏
@@ -1565,26 +1434,119 @@ function resolveSessionSpace(row, index) {
   return fallback && index.byId[fallback] ? index.byId[fallback] : null;
 }
 
+// 目标账号名单：null 表示全部已登录账号，数组（含空数组）表示明确名单。
+// 数组去重、去空串、只留字符串，保证读回来的值与写入时的语义一致。
+function normalizeAutoCopyTargetUids(value) {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set();
+  const list = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const uid = item.trim();
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    list.push(uid);
+  }
+  return list;
+}
+
+// 三档只存两档：pool 由 sharedSessionPoolEnabled 表达，配置里只有 off/session。
+function normalizeAutoCopyMode(value) {
+  return value === 'session' ? 'session' : 'off';
+}
+
+function normalizeAutoCopyTargets(value) {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const workspaces = {};
+  const sessions = {};
+  const wsSrc = src.workspaces && typeof src.workspaces === 'object' && !Array.isArray(src.workspaces) ? src.workspaces : {};
+  for (const rawKey of Object.keys(wsSrc)) {
+    const canonical = canonicalWorkspace(rawKey);
+    if (!canonical || isUnsafeObjectKey(canonical)) continue;
+    const storageKey = findWorkspaceEntryKey(workspaces, canonical) || canonical;
+    // null 是显式「全部账号」的哨兵：键还在表示这一层自己定了，不再继承父级。
+    // 旧格式没写过 null，只有数组，读到未知值仍按原逻辑丢弃。
+    if (wsSrc[rawKey] === null) { workspaces[storageKey] = null; continue; }
+    const uids = normalizeAutoCopyTargetUids(wsSrc[rawKey]);
+    if (uids) workspaces[storageKey] = uids;
+  }
+  const sessionSrc = src.sessions && typeof src.sessions === 'object' && !Array.isArray(src.sessions) ? src.sessions : {};
+  for (const lineageId of Object.keys(sessionSrc)) {
+    const key = String(lineageId || '').trim();
+    if (!key || isUnsafeObjectKey(key)) continue;
+    if (sessionSrc[lineageId] === null) { sessions[key] = null; continue; }
+    const uids = normalizeAutoCopyTargetUids(sessionSrc[lineageId]);
+    if (uids) sessions[key] = uids;
+  }
+  return {
+    default: normalizeAutoCopyTargetUids(src.default),
+    workspaces,
+    sessions,
+  };
+}
+
+function cloneAutoCopyTargets(value) {
+  return normalizeAutoCopyTargets(value);
+}
+
+// version 2 的判定只看这四个集合字段；mode/targets 是后补字段，补齐时不升 version，
+// 已有规则一律保留，避免为了加字段把用户配置整个重建。
+function isCurrentAutoCopyMeta(value) {
+  return !!(value && value.version === 2 && value.sessions && value.sessionIndex && value.workspaces && value.copies);
+}
+
+// 「是否已有可用规则」只做判定，不改写：v2 的线图与 v1 的 uid 分桶都只看顶层有没有条目，
+// 用来给缺失的 modeChosen 补默认值（有规则的老用户不可能还没做过首次选择）。
+function hasAutoCopyRules(config) {
+  if (!config || typeof config !== 'object') return false;
+  if (config.allSessions === true) return true;
+  const sessions = config.sessions && typeof config.sessions === 'object' && !Array.isArray(config.sessions) ? config.sessions : null;
+  const workspaces = config.workspaces && typeof config.workspaces === 'object' && !Array.isArray(config.workspaces) ? config.workspaces : null;
+  return !!(sessions && Object.keys(sessions).length) || !!(workspaces && Object.keys(workspaces).length);
+}
+
 function ensureAutoCopyMeta(meta) {
   const current = meta.autoCopy;
-  if (current && current.version === 2 && current.sessions && current.sessionIndex && current.workspaces && current.copies) {
+  if (isCurrentAutoCopyMeta(current)) {
+    if (current.mode !== 'off' && current.mode !== 'session') current.mode = 'off';
+    // modeChosen 记录「用户做过首次同步方式选择」，缺省时按「是否已有可用规则」补：
+    // 升级前已经配过全量档或名单/工作区规则的老用户显然选过了，补成 false 会让
+    // 他们一进会话页就被弹首次进入的卡片。
+    if (typeof current.modeChosen !== 'boolean') current.modeChosen = hasAutoCopyRules(current);
+    const targets = current.targets && typeof current.targets === 'object' && !Array.isArray(current.targets)
+      ? current.targets
+      : (current.targets = {});
+    if (!Object.prototype.hasOwnProperty.call(targets, 'default') || (targets.default !== null && !Array.isArray(targets.default))) targets.default = null;
+    if (!targets.workspaces || typeof targets.workspaces !== 'object' || Array.isArray(targets.workspaces)) targets.workspaces = {};
+    if (!targets.sessions || typeof targets.sessions !== 'object' || Array.isArray(targets.sessions)) targets.sessions = {};
     return current;
   }
 
   // 1.0.15 stored rules under sourceUid. Convert them once to global session lineages
   // and global workspace paths so a migration/copy keeps the same shared identity.
   const legacy = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
-  const next = { version: 2, allSessions: false, sessions: {}, sessionIndex: {}, workspaces: {}, copies: {} };
+  const next = { version: 2, allSessions: false, mode: 'off', modeChosen: false, targets: { default: null, workspaces: {}, sessions: {} }, sessions: {}, sessionIndex: {}, workspaces: {}, copies: {} };
+  // 重建分支也要保住已写的同步设置，否则重建会把档位与目标账号清掉。
+  if (legacy.mode === 'session') next.mode = 'session';
+  // 旧格式没有 modeChosen：只要带 legacy 规则就视为选过，否则升级后会再弹一次卡片。
+  if (legacy.modeChosen === true || hasAutoCopyRules(legacy)) next.modeChosen = true;
+  if (legacy.targets) next.targets = normalizeAutoCopyTargets(legacy.targets);
+  // 重建会把所有 lineageId 重新生成，旧 targets.sessions 的键（lineageId）
+  // 全部失效；留着只会是一批永远解析不到的孤儿键，直接清空。
+  // targets.default 与 targets.workspaces 按账号/路径取值，与 lineage 无关，保留。
+  next.targets.sessions = {};
   const legacySessions = legacy.sessions && typeof legacy.sessions === 'object' ? legacy.sessions : {};
   for (const sourceUid of Object.keys(legacySessions)) {
+    if (isUnsafeObjectKey(sourceUid)) continue;
     const bucket = legacySessions[sourceUid];
     if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
     for (const sessionId of Object.keys(bucket)) {
+      if (isUnsafeObjectKey(sessionId)) continue;
       const legacyRule = bucket[sessionId];
       if (legacyRule === false || (legacyRule && typeof legacyRule === 'object' && legacyRule.enabled === false)) continue;
       const lineageId = crypto.randomUUID();
       next.sessions[lineageId] = { enabled: true, members: [{ uid: sourceUid, id: sessionId }], createdAt: Date.now() };
-      if (!next.sessionIndex[sourceUid]) next.sessionIndex[sourceUid] = {};
+      if (!hasOwnKey(next.sessionIndex, sourceUid)) next.sessionIndex[sourceUid] = {};
       next.sessionIndex[sourceUid][sessionId] = lineageId;
     }
   }
@@ -1595,7 +1557,7 @@ function ensureAutoCopyMeta(meta) {
     for (const cwd of Object.keys(bucket)) {
       if (bucket[cwd] === false) continue;
       const canonical = canonicalWorkspace(cwd);
-      if (canonical) next.workspaces[canonical] = String(bucket[cwd] || cwd);
+      if (canonical && !isUnsafeObjectKey(canonical)) next.workspaces[canonical] = String(bucket[cwd] || cwd);
     }
   }
   const legacyCopies = legacy.copies && typeof legacy.copies === 'object' ? legacy.copies : {};
@@ -1612,9 +1574,10 @@ function ensureAutoCopyMeta(meta) {
 }
 
 // Auto-copy rules are read several times per session during a sync batch.
-// Memoize on the meta file fingerprint; all writes go through writeMeta
-// (tmp + rename), which always bumps mtime, so a stale view lasts at most one
-// call and self-corrects on the next stat.
+// Memoize on the meta file fingerprint; normal writes go through writeMeta
+// (tmp + rename) and actively invalidate this cache. External meta replacements
+// (for example shared-pool restore) must call invalidateAutoCopyConfigCache too,
+// because coarse filesystems can preserve both mtime and size.
 // Callers (including auto-copy planning) must reuse readAutoCopyConfig instead
 // of re-reading meta.json; the single mtime/size cache already covers them all.
 const autoCopyConfigCache = new Map();
@@ -1624,6 +1587,11 @@ const autoCopyConfigStats = { calls: 0, misses: 0 };
 function getAutoCopyConfigStats() {
   return { ...autoCopyConfigStats };
 }
+// 每次写盘后清掉本目录的缓存，不再只靠 mtime+size 指纹。
+invalidateAutoCopyConfigCacheHook = (dataDir) => { autoCopyConfigCache.delete(dataDir); };
+function invalidateAutoCopyConfigCache(dataDir) {
+  if (invalidateAutoCopyConfigCacheHook) invalidateAutoCopyConfigCacheHook(dataDir);
+}
 function readAutoCopyConfig(dataDir) {
   autoCopyConfigStats.calls++;
   let fingerprint = null;
@@ -1632,18 +1600,32 @@ function readAutoCopyConfig(dataDir) {
   if (cached && cached.fingerprint === fingerprint) return cached.value;
   autoCopyConfigStats.misses++;
   const meta = readMeta(dataDir);
-  const wasCurrent = !!(meta.autoCopy && meta.autoCopy.version === 2);
+  // 后补字段（mode/targets/modeChosen）缺失时同样要回写：否则每次读都要在内存里补一遍，
+  // 而且缓存指纹不变会一直返回没有补齐的旧值。非法 mode 也会在
+  // ensureAutoCopyMeta 里被规范成 off，因此同样算「不干净」，必须回写修正磁盘脏值。
+  const wasCurrent = !!(isCurrentAutoCopyMeta(meta.autoCopy) &&
+    meta.autoCopy.mode !== undefined && meta.autoCopy.targets !== undefined &&
+    meta.autoCopy.modeChosen !== undefined &&
+    (meta.autoCopy.mode === 'off' || meta.autoCopy.mode === 'session'));
   const autoCopy = ensureAutoCopyMeta(meta);
   if (!wasCurrent) {
-    writeMeta(dataDir, meta);
+    writeMeta(dataDir, meta, { verified: true });
     try { const stat = fs.statSync(metaFile(dataDir)); fingerprint = stat.mtimeMs + ':' + stat.size; } catch (_) { fingerprint = null; }
   }
   const value = {
-    allSessions: autoCopy.allSessions === true,
+    // 同步会话档就是「全量」：选它等于所有已有会话和新会话都同步，逐行只在这之上
+    // 断开（userDisabled）或换账号。旧版本曾把这两个字段写成「档位已切、全量未跟」，
+    // 那样面板会显示已连接 0 而档位停在同步会话，这里按档位把它读正。
+    allSessions: autoCopy.allSessions === true || normalizeAutoCopyMode(autoCopy.mode) === 'session',
+    mode: normalizeAutoCopyMode(autoCopy.mode),
+    modeChosen: autoCopy.modeChosen === true,
+    targets: cloneAutoCopyTargets(autoCopy.targets),
     sessions: autoCopy.sessions,
     sessionIndex: autoCopy.sessionIndex,
     workspaces: autoCopy.workspaces,
     copies: autoCopy.copies,
+    // normalizeAutoCopyLineages 据此判断重复项是否变化，命中缓存时无需再读盘。
+    duplicates: Array.isArray(autoCopy.duplicates) ? autoCopy.duplicates : [],
   };
   autoCopyConfigCache.set(dataDir, { fingerprint, value });
   return value;
@@ -1653,17 +1635,46 @@ function autoCopyRuleKey(lineageId, targetUid) {
   return JSON.stringify([String(lineageId || ''), String(targetUid || '')]);
 }
 
+// autoCopy 配置的唯一读改写入口：一次 readMeta、一次 writeMeta。
+// 分成两次调用会留下「成员已加、映射未写」的持久态，崩溃后要等下一次同步计划
+// 重算才自愈，面板在这期间把这条会话显示成未同步。
+// mutator 必须是同步的：writeMeta 没有比较后写入，中间任何 await 之后写盘都会
+// 用旧视图覆盖别人刚写进去的内容。
+function mutateAutoCopyConfig(dataDir, mutate) {
+  const meta = readMeta(dataDir);
+  const config = ensureAutoCopyMeta(meta);
+  const outcome = mutate(config) || {};
+  if (outcome.changed !== false) writeMeta(dataDir, meta, { verified: true });
+  return outcome.value;
+}
+
+// 复制成功后「挂成员 + 写映射」必须一次落盘。找不到 lineage 时仍然写映射：
+// 与原来两个独立调用串联时的行为一致，映射缺失会让面板一直显示未同步。
+function setAutoCopySessionMemberAndMapping(dataDir, lineageId, uid, sessionId, mapping, options = {}) {
+  return mutateAutoCopyConfig(dataDir, (config) => {
+    const memberAdded = applyLineageMember(config, lineageId, uid, sessionId, options);
+    const key = autoCopyRuleKey(lineageId, uid);
+    config.copies[key] = Object.assign({}, mapping, { updatedAt: Date.now() });
+    return { value: { memberAdded, mapping: config.copies[key] } };
+  });
+}
+
 function getAutoCopyRules(dataDir, uid) {
   const config = readAutoCopyConfig(dataDir);
   const sourceUid = String(uid || '').trim();
-  const index = config.sessionIndex[sourceUid] || {};
+  const sourceIndex = hasOwnKey(config.sessionIndex, sourceUid) && !isUnsafeObjectKey(sourceUid)
+    ? config.sessionIndex[sourceUid]
+    : null;
+  const index = sourceIndex && typeof sourceIndex === 'object' && !Array.isArray(sourceIndex) ? sourceIndex : {};
   const sessionIds = [];
   const lineages = {};
   const allLineages = {};
   const branchSessionIds = [];
+  const disabledSessionIds = [];
   for (const sessionId of Object.keys(index)) {
-    const lineageId = index[sessionId];
-    const lineage = config.sessions[lineageId];
+    if (isUnsafeObjectKey(sessionId)) continue;
+    const lineageId = hasOwnKey(index, sessionId) ? index[sessionId] : '';
+    const lineage = lineageId && hasOwnKey(config.sessions, lineageId) ? config.sessions[lineageId] : null;
     if (lineage) {
       allLineages[sessionId] = lineageId;
       if ((Array.isArray(lineage.members) ? lineage.members : []).some(member => member && member.uid === sourceUid && member.id === sessionId && member.branchCopy === true)) branchSessionIds.push(sessionId);
@@ -1672,9 +1683,17 @@ function getAutoCopyRules(dataDir, uid) {
       sessionIds.push(sessionId);
       lineages[sessionId] = lineageId;
     }
+    // enabled:false 只是「这条 lineage 不是用户显式开启的」哨兵（手动复制建档、
+    // 全量档下隐式建档都这么写），不代表用户关掉了同步。禁用名单只收显式关闭。
+    if (lineage && lineage.userDisabled === true) {
+      disabledSessionIds.push(sessionId);
+    }
   }
   return {
     allSessions: config.allSessions === true,
+    mode: config.mode,
+    targets: cloneAutoCopyTargets(config.targets),
+    disabledSessionIds,
     sessionIds,
     lineages,
     allLineages,
@@ -1708,14 +1727,166 @@ function setAutoCopyAllSessions(dataDir, enabled) {
   return { allSessions: config.allSessions };
 }
 
+// 关闭同步档＝断联所有连接：档位只决定「要不要同步」，连着谁记在 list/lineage 里。
+// 只把 mode 改成 off 会把旧名单留在盘上，下次开同步时它们悄悄生效（看起来像自己连上
+// 了）。这里一次清干净：目标账号名单、工作区规则、逐会话的「已连接」，全部断开。
+// lineage 本身必须保留（members 与 sessionIndex 是副本去重的身份），只把 enabled 打回
+// 「非用户显式开启」的哨兵值、去掉 userDisabled：留着显式关闭的话，重新开「同步会话」
+// 这些会话会被当成用户关过而不连。
+function disconnectAllAutoCopyConnections(config) {
+  let changed = false;
+  const targets = config.targets && typeof config.targets === 'object' && !Array.isArray(config.targets)
+    ? config.targets
+    : (config.targets = {});
+  if (targets.default !== null && targets.default !== undefined) { targets.default = null; changed = true; }
+  if (targets.workspaces && Object.keys(targets.workspaces).length) { targets.workspaces = {}; changed = true; }
+  if (targets.sessions && Object.keys(targets.sessions).length) { targets.sessions = {}; changed = true; }
+  const lineages = config.sessions && typeof config.sessions === 'object' && !Array.isArray(config.sessions)
+    ? config.sessions
+    : {};
+  for (const lineageId of Object.keys(lineages)) {
+    const lineage = lineages[lineageId];
+    if (!lineage || typeof lineage !== 'object' || Array.isArray(lineage)) continue;
+    if (lineage.enabled !== false) { lineage.enabled = false; changed = true; }
+    // 显式关闭标记（true）与「显式开启过」的 false 都去掉：断联后 lineage 回到
+    // 未表态状态，下次开同步不会被当成用户关过。
+    if (Object.prototype.hasOwnProperty.call(lineage, 'userDisabled')) { delete lineage.userDisabled; changed = true; }
+  }
+  if (config.workspaces && typeof config.workspaces === 'object' && !Array.isArray(config.workspaces)
+    && Object.keys(config.workspaces).length) {
+    config.workspaces = {};
+    changed = true;
+  }
+  return changed;
+}
+
+// mode 与 allSessions 是同一次设置的两个字段，必须一次读改写：分开调
+// setAutoCopyMode / setAutoCopyAllSessions 会写两次 meta，两次之间留下
+// 「档位已切、全量开关未跟」的中途态，并发读会看到不一致的组合。
+function setAutoCopySettings(dataDir, { mode, allSessions, modeChosen, disconnectAll } = {}) {
+  if (mode !== undefined && mode !== 'off' && mode !== 'session') throw new Error('无效的同步模式');
+  if (allSessions !== undefined && typeof allSessions !== 'boolean') throw new Error('无效的全量同步开关');
+  if (modeChosen !== undefined && typeof modeChosen !== 'boolean') throw new Error('无效的首次选择标记');
+  const meta = readMeta(dataDir);
+  // 先记下盘上的原值（含字段缺失/脏值）：三个字段都没变就不写盘，
+  // 否则每次设置都抖一次 mtime，readAutoCopyConfig 的指纹缓存与文件监听白跑。
+  const raw = meta.autoCopy && typeof meta.autoCopy === 'object' && !Array.isArray(meta.autoCopy) ? meta.autoCopy : {};
+  const prevMode = raw.mode === 'off' || raw.mode === 'session' ? raw.mode : null;
+  const prevAllSessions = typeof raw.allSessions === 'boolean' ? raw.allSessions : null;
+  const prevModeChosen = typeof raw.modeChosen === 'boolean' ? raw.modeChosen : null;
+  const config = ensureAutoCopyMeta(meta);
+  if (mode !== undefined) config.mode = mode;
+  if (allSessions !== undefined) config.allSessions = allSessions === true;
+  // 用户既然点了某一档，就算做过首次选择；只有显式传 modeChosen:false 才不置。
+  if (modeChosen !== undefined) config.modeChosen = modeChosen === true;
+  else if (mode !== undefined) config.modeChosen = true;
+  // 关闭档带 disconnectAll 时连同连接一起断：断开改的是名单/lineage，不体现在
+  // mode/allSessions 上，所以它自己也要能触发写盘，否则清完不落盘等于没清。
+  const disconnected = disconnectAll === true && config.mode === 'off'
+    ? disconnectAllAutoCopyConnections(config)
+    : false;
+  const changed = disconnected
+    || config.mode !== prevMode
+    || (config.allSessions === true) !== prevAllSessions
+    || (config.modeChosen === true) !== prevModeChosen;
+  if (changed) writeMeta(dataDir, meta);
+  return { mode: config.mode, allSessions: config.allSessions, modeChosen: config.modeChosen === true };
+}
+
+// 判定顺序：显式关闭（userDisabled）优先于全量档，全量档优先于名单/工作区。
+// 这样 enabled:false 的哨兵 lineage 在全量档下仍然默认同步。
 function isAutoCopySessionSelected(rules, session) {
+  if (!session) return false;
+  const sessionId = String(session.id || '');
+  const disabledSessionIds = rules && Array.isArray(rules.disabledSessionIds) ? rules.disabledSessionIds : [];
+  if (sessionId && disabledSessionIds.some((id) => String(id) === sessionId)) return false;
   if (rules && rules.allSessions === true) return true;
-  const sessionId = String(session && session.id || '');
-  const workspace = canonicalWorkspace(session && session.cwd);
+  const workspace = workspaceMatchKey(session.cwd);
   const sessionIds = rules && Array.isArray(rules.sessionIds) ? rules.sessionIds : [];
   const workspaces = rules && Array.isArray(rules.workspaces) ? rules.workspaces : [];
   return sessionIds.some((id) => String(id) === sessionId)
-    || workspaces.some((cwd) => canonicalWorkspace(cwd) === workspace);
+    || workspaces.some((cwd) => workspaceMatchKey(cwd) === workspace);
+}
+
+// 三档里的 off/session 两档写在这里；pool 由 sharedSessionPoolEnabled 表达，
+// 不落配置，因为开池是破坏性合并，有独立实现。
+function setAutoCopyMode(dataDir, mode) {
+  if (mode !== 'off' && mode !== 'session') throw new Error('无效的同步模式');
+  const meta = readMeta(dataDir);
+  const config = ensureAutoCopyMeta(meta);
+  config.mode = mode;
+  writeMeta(dataDir, meta);
+  return { mode: config.mode };
+}
+
+// 目标账号名单只有一个写入口：按 default / workspace / session 三种范围写入。
+// uids: null = 该范围明确不限账号（workspace/session 括号写 null 哨兵，压过父级名单，
+// 不能再靠删键表达——删键会回落继承工作区或默认名单，把「全部账号」变成「随父级」）；
+// 空数组 = 明确不同步任何账号；clear: true = 取消该范围的限定、回退继承父级。
+function setAutoCopyTargets(dataDir, { scope, key, uids, clear } = {}) {
+  if (scope !== 'default' && scope !== 'workspace' && scope !== 'session') throw new Error('无效的目标账号范围');
+  const remove = clear === true;
+  if (!remove && uids !== null && !Array.isArray(uids)) throw new Error('目标账号名单无效');
+  const meta = readMeta(dataDir);
+  const config = ensureAutoCopyMeta(meta);
+  const targets = config.targets;
+  if (scope === 'default') {
+    targets.default = remove || uids === null ? null : normalizeAutoCopyTargetUids(uids);
+    writeMeta(dataDir, meta);
+    return cloneAutoCopyTargets(targets);
+  }
+  if (scope === 'workspace') {
+    const workspace = canonicalWorkspace(key);
+    if (!workspace) throw new Error('缺少工作区路径');
+    if (isUnsafeObjectKey(workspace)) throw new Error('无效的工作区路径');
+    const existingKey = findWorkspaceEntryKey(targets.workspaces, workspace);
+    const storageKey = existingKey || workspace;
+    if (remove) delete targets.workspaces[storageKey];
+    else targets.workspaces[storageKey] = uids === null ? null : normalizeAutoCopyTargetUids(uids);
+    writeMeta(dataDir, meta);
+    return cloneAutoCopyTargets(targets);
+  }
+  const lineageId = String(key || '').trim();
+  if (!lineageId) throw new Error('缺少会话同步规则标识');
+  if (isUnsafeObjectKey(lineageId)) throw new Error('无效的会话同步规则标识');
+  // 只在已有 lineage 上写名单，避免留下永远不会被解析到的孤儿键。
+  if (!hasOwnKey(config.sessions, lineageId) || !config.sessions[lineageId]) throw new Error('会话同步规则不存在');
+  if (remove) delete targets.sessions[lineageId];
+  else targets.sessions[lineageId] = uids === null ? null : normalizeAutoCopyTargetUids(uids);
+  writeMeta(dataDir, meta);
+  return cloneAutoCopyTargets(targets);
+}
+
+// 解析优先级：会话 lineage 命中优先，其次工作区，最后 default。
+// 返回 null 表示不限账号，返回数组表示只允许名单内的目标账号。
+// 命中一层但值是 null 哨兵＝这一层明确全部账号，直接停止，不能再往下继承。
+function resolveAutoCopyTargets(config, { lineageId, workspace } = {}) {
+  const targets = config && config.targets && typeof config.targets === 'object' ? config.targets : null;
+  if (!targets) return null;
+  const lineage = String(lineageId || '');
+  if (lineage && !isUnsafeObjectKey(lineage) && hasOwnKey(targets.sessions, lineage)) {
+    const own = targets.sessions[lineage];
+    if (own === null) return null;
+    if (Array.isArray(own)) return own.slice();
+  }
+  const workspaceKey = workspaceMatchKey(workspace);
+  if (workspaceKey && !isUnsafeObjectKey(workspaceKey) && targets.workspaces && typeof targets.workspaces === 'object' && !Array.isArray(targets.workspaces)) {
+    const matchedKey = findWorkspaceEntryKey(targets.workspaces, workspace);
+    if (matchedKey) {
+      const own = targets.workspaces[matchedKey];
+      if (own === null) return null;
+      if (Array.isArray(own)) return own.slice();
+    }
+  }
+  return Array.isArray(targets.default) ? targets.default.slice() : null;
+}
+
+function autoCopyTargetAllows(config, targetUid, ctx) {
+  // 允许直接传配置对象，也允许只传 targets 子对象，两条路径都收敛到同一个解析器。
+  const targets = config && config.targets && typeof config.targets === 'object' ? config.targets : config;
+  const allowed = resolveAutoCopyTargets({ targets }, ctx);
+  if (!allowed) return true;
+  return allowed.includes(String(targetUid || '').trim());
 }
 
 function setAutoCopyRule(dataDir, { uid, kind, key, enabled }) {
@@ -1723,32 +1894,55 @@ function setAutoCopyRule(dataDir, { uid, kind, key, enabled }) {
   if (kind !== 'session' && kind !== 'workspace') throw new Error('无效的自动复制规则类型');
   const value = kind === 'workspace' ? canonicalWorkspace(key) : String(key || '').trim();
   if (!value) throw new Error('缺少自动复制规则标识');
+  if (isUnsafeObjectKey(value)) throw new Error('无效的自动复制规则标识');
   const meta = readMeta(dataDir);
   const config = ensureAutoCopyMeta(meta);
   if (kind === 'workspace') {
-    if (enabled) config.workspaces[value] = String(key || '').trim();
-    else delete config.workspaces[value];
+    const existingKey = findWorkspaceEntryKey(config.workspaces, value);
+    const storageKey = existingKey || value;
+    if (enabled) config.workspaces[storageKey] = String(key || '').trim();
+    else delete config.workspaces[storageKey];
     writeMeta(dataDir, meta);
     return getAutoCopyRules(dataDir, sourceUid);
   }
   if (!sourceUid) throw new Error('缺少源账号 uid');
-  if (!config.sessionIndex[sourceUid]) config.sessionIndex[sourceUid] = {};
-  const lineageId = config.sessionIndex[sourceUid][value];
+  if (isUnsafeObjectKey(sourceUid)) throw new Error('无效的源账号 uid');
+  if (!hasOwnKey(config.sessionIndex, sourceUid) || !config.sessionIndex[sourceUid]
+    || typeof config.sessionIndex[sourceUid] !== 'object' || Array.isArray(config.sessionIndex[sourceUid])) {
+    config.sessionIndex[sourceUid] = {};
+  }
+  const sourceIndex = config.sessionIndex[sourceUid];
+  const lineageId = hasOwnKey(sourceIndex, value) ? sourceIndex[value] : '';
   if (enabled) {
-    const lineage = lineageId && config.sessions[lineageId]
-      ? config.sessions[lineageId]
-      : { enabled: true, members: [], createdAt: Date.now() };
-    if (!lineageId) {
+    const existing = lineageId && hasOwnKey(config.sessions, lineageId) ? config.sessions[lineageId] : null;
+    const lineage = existing || { enabled: true, userDisabled: false, members: [], createdAt: Date.now() };
+    // 开启时两个标记一起恢复：enabled 的旧语义（是否显式开启）保持不变。
+    lineage.enabled = true;
+    lineage.userDisabled = false;
+    // 索引指向的 lineage 已被清理时，旧 id 就是悬空指针：必须换成新建的 id，
+    // 否则新 lineage 既没挂进 config.sessions，也无法被后续关闭/清理找到。
+    if (!existing) {
       const createdId = crypto.randomUUID();
       config.sessions[createdId] = lineage;
-      config.sessionIndex[sourceUid][value] = createdId;
-      addLineageMember(lineage, sourceUid, value);
-    } else {
-      lineage.enabled = true;
-      addLineageMember(lineage, sourceUid, value);
+      sourceIndex[value] = createdId;
     }
+    addLineageMember(lineage, sourceUid, value);
   } else {
-    if (lineageId && config.sessions[lineageId]) config.sessions[lineageId].enabled = false;
+    // 全量档下从未建过 lineage 的会话也要能显式关闭：只写 userDisabled 不够，
+    // 没有 lineage 时旧逻辑直接跳过，接口回 ok 但禁用名单不变，界面像断开失败。
+    // 新建时 enabled 留 false 哨兵（非用户显式开启），关闭只由 userDisabled 表达。
+    let targetLineageId = lineageId && hasOwnKey(config.sessions, lineageId) ? lineageId : '';
+    let lineage = targetLineageId ? config.sessions[targetLineageId] : null;
+    if (!lineage) {
+      targetLineageId = crypto.randomUUID();
+      lineage = { enabled: false, userDisabled: true, members: [], createdAt: Date.now() };
+      config.sessions[targetLineageId] = lineage;
+      sourceIndex[value] = targetLineageId;
+    }
+    // 用户关闭只记在 userDisabled 上，不动 enabled：否则会与「非显式开启」
+    // 的哨兵值混在一起，全量档下新建的 lineage 会被误判成用户关闭。
+    lineage.userDisabled = true;
+    addLineageMember(lineage, sourceUid, value);
   }
   writeMeta(dataDir, meta);
   return getAutoCopyRules(dataDir, sourceUid);
@@ -1763,8 +1957,15 @@ function addLineageMember(lineage, uid, id) {
 
 function getAutoCopySession(dataDir, uid, sessionId) {
   const config = readAutoCopyConfig(dataDir);
-  const lineageId = config.sessionIndex[String(uid || '').trim()] && config.sessionIndex[String(uid || '').trim()][String(sessionId || '').trim()];
-  const lineage = lineageId ? config.sessions[lineageId] : null;
+  const sourceUid = String(uid || '').trim();
+  const sessionKey = String(sessionId || '').trim();
+  const sourceIndex = sourceUid && !isUnsafeObjectKey(sourceUid) && hasOwnKey(config.sessionIndex, sourceUid)
+    ? config.sessionIndex[sourceUid]
+    : null;
+  const lineageId = sourceIndex && sessionKey && !isUnsafeObjectKey(sessionKey) && hasOwnKey(sourceIndex, sessionKey)
+    ? sourceIndex[sessionKey]
+    : '';
+  const lineage = lineageId && hasOwnKey(config.sessions, lineageId) ? config.sessions[lineageId] : null;
   return { lineageId: lineageId || null, enabled: !!(lineage && lineage.enabled !== false) };
 }
 
@@ -1773,7 +1974,10 @@ function getAutoCopySession(dataDir, uid, sessionId) {
 // the copier repair stale mappings without creating another row.
 function getAutoCopySessionMembers(dataDir, lineageId, uid) {
   const config = readAutoCopyConfig(dataDir);
-  const lineage = config.sessions[String(lineageId || '')];
+  const lineageKey = String(lineageId || '');
+  const lineage = lineageKey && !isUnsafeObjectKey(lineageKey) && hasOwnKey(config.sessions, lineageKey)
+    ? config.sessions[lineageKey]
+    : null;
   if (!lineage || !Array.isArray(lineage.members)) return [];
   const targetUid = uid === undefined || uid === null ? null : String(uid);
   const seen = new Set();
@@ -1794,7 +1998,10 @@ function getAutoCopySessionMembers(dataDir, lineageId, uid) {
 // not only the account that happened to be active during the switch.
 function getAutoCopySessionMemberRecords(dataDir, lineageId) {
   const config = readAutoCopyConfig(dataDir);
-  const lineage = config.sessions[String(lineageId || '')];
+  const lineageKey = String(lineageId || '');
+  const lineage = lineageKey && !isUnsafeObjectKey(lineageKey) && hasOwnKey(config.sessions, lineageKey)
+    ? config.sessions[lineageKey]
+    : null;
   if (!lineage || !Array.isArray(lineage.members)) return [];
   const seen = new Set();
   const result = [];
@@ -1889,8 +2096,9 @@ function collectAutoCopyDuplicates(config) {
 }
 
 function normalizeAutoCopyLineages(dataDir) {
-  const meta = readMeta(dataDir);
-  const config = ensureAutoCopyMeta(meta);
+  // 计划生成时每次都会调用：命中 readAutoCopyConfig 缓存就直接判断重复项，
+  // 无变化时不再额外解析或写盘；有变化才走既有的读改写与缓存失效。
+  const config = readAutoCopyConfig(dataDir);
   const duplicates = collectAutoCopyDuplicates(config);
   const previous = Array.isArray(config.duplicates) ? config.duplicates : [];
   const unchanged = previous.length === duplicates.length && previous.every((item, index) => item
@@ -1898,8 +2106,9 @@ function normalizeAutoCopyLineages(dataDir) {
     && String(item.uid) === duplicates[index].uid
     && String(item.id) === duplicates[index].id);
   if (unchanged) return false;
-  config.duplicates = duplicates;
-  writeMeta(dataDir, meta);
+  const meta = readMeta(dataDir);
+  ensureAutoCopyMeta(meta).duplicates = duplicates;
+  writeMeta(dataDir, meta, { verified: true });
   return true;
 }
 
@@ -1950,9 +2159,11 @@ function mergeAutoCopyLineages(dataDir, fromLineageId, intoLineageId) {
   return { ok: true, movedMembers };
 }
 
-function addAutoCopySessionMember(dataDir, lineageId, uid, sessionId, options = {}) {
-  const meta = readMeta(dataDir);
-  const config = ensureAutoCopyMeta(meta);
+// 把一条会话挂到 lineage 上（含 sessionIndex 迁移与 branchCopy 标记）。
+// 只改传进来的 config 对象，不读盘不写盘：调用方要么走 mutateAutoCopyConfig，
+// 要么自己 readMeta/writeMeta。原来这段逻辑内联在 addAutoCopySessionMember 里，
+// 复制成功时需要和映射一起落盘，只能抽出来复用。
+function applyLineageMember(config, lineageId, uid, sessionId, options = {}) {
   const lineage = config.sessions[String(lineageId || '')];
   if (!lineage) return false;
   const sourceUid = String(uid || '').trim();
@@ -1967,8 +2178,16 @@ function addAutoCopySessionMember(dataDir, lineageId, uid, sessionId, options = 
   config.sessionIndex[sourceUid][id] = String(lineageId);
   addLineageMember(lineage, sourceUid, id);
   if (options.branchCopy === true) lineage.members.find(member => member.uid === sourceUid && member.id === id).branchCopy = true;
-  writeMeta(dataDir, meta);
   return true;
+}
+
+function addAutoCopySessionMember(dataDir, lineageId, uid, sessionId, options = {}) {
+  const meta = readMeta(dataDir);
+  const config = ensureAutoCopyMeta(meta);
+  const applied = applyLineageMember(config, lineageId, uid, sessionId, options);
+  // 原来在找不到 lineage 时直接返回，不写盘；保持「没有生效就不落盘」。
+  if (applied) writeMeta(dataDir, meta);
+  return applied;
 }
 
 // Remove only one member from a lineage.  Unlike removeAutoCopySession this
@@ -2042,6 +2261,8 @@ function removeAutoCopyLineageMembers(dataDir, items) {
     const lineage = config.sessions[lineageId];
     if (lineage && (!Array.isArray(lineage.members) || !lineage.members.length)) {
       delete config.sessions[lineageId];
+      // lineage 一旦删除，按 lineageId 存的账号名单就成了永远解析不到的孤儿键。
+      if (config.targets && config.targets.sessions) delete config.targets.sessions[lineageId];
       for (const key of Object.keys(config.copies || {})) {
         try {
           const parts = JSON.parse(key);
@@ -2056,6 +2277,133 @@ function removeAutoCopyLineageMembers(dataDir, items) {
     writeMeta(dataDir, meta);
   }
   return removed;
+}
+
+// 会话被硬删（面板清理、官方清理或外部工具）后，autoCopy 里会留下指向已不存在
+// 会话的成员、索引与复制账本条目。它们不会自己消失，只会在「重复副本管理」里
+// 长期显示成失效项。本函数按会话表的实际存在集做一次收敛：
+//   1. 摘掉不存在的成员；同一组还有存活成员时写墓碑，恢复入口仍能按 lineage 定位；
+//   2. 成员全部失效的组连同 targets/copies 一起删除（这种组已没有可恢复的会话，
+//      保留墓碑只会让失效项永远留在面板里）；
+//   3. 删掉指向已不存在组的 sessionIndex 项；仍属存活组的索引是恢复线索，保留；
+//   4. 目标会话已不存在的 copies 账本条目删除，没有目标 id 的旧条目不动；
+//   5. 重算 duplicates。
+// 只传会话表里仍存在的 id（软删行也算存在），绝不按标题或内容推断。
+function pruneAutoCopyStaleEntries(dataDir, existingIds, options = {}) {
+  const dryRun = !!(options && options.dryRun === true);
+  const existing = existingIds instanceof Set
+    ? existingIds
+    : new Set((Array.isArray(existingIds) ? existingIds : [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean));
+  const result = { changed: false, removedMembers: 0, removedLineages: 0, removedCopies: 0, removedIndexes: 0 };
+  const plan = dryRun ? { lineages: [], members: [], indexes: [], copies: [] } : null;
+  const meta = readMeta(dataDir);
+  const previous = meta.autoCopy;
+  const config = ensureAutoCopyMeta(meta);
+  let changed = config !== previous;
+
+  for (const [lineageId, lineage] of Object.entries(config.sessions)) {
+    if (!lineage || !Array.isArray(lineage.members)) continue;
+    const kept = [];
+    const dropped = [];
+    const hadTombstones = Array.isArray(lineage.deletedMembers) && lineage.deletedMembers.length > 0;
+    for (const member of lineage.members) {
+      const uid = String(member && member.uid || '').trim();
+      const id = String(member && member.id || '').trim();
+      // 没 id 的成员面板上看不到，不能被悄悄删掉，保持原样等人工处理。
+      if (!id) { kept.push(member); continue; }
+      if (existing.has(id)) { kept.push(member); continue; }
+      dropped.push({ uid, id });
+      result.removedMembers++;
+      if (plan) plan.members.push({ lineageId, uid, id });
+      changed = true;
+    }
+    if (!dropped.length) continue;
+    lineage.members = kept;
+    // 组里还有成员，或这个组本来就靠墓碑恢复，或仍带删除排除（purge-deleted 走
+    // preserveMembers 不写墓碑，排除名单让空组保留），都必须补墓碑：否则空组留下
+    // 却失去恢复线索，releaseSessionDeletionLineage 无法按 lineage 解除排除。
+    // 完全裸的空组随组删除，免得墓碑反过来把该清理的历史组留在文件里。
+    const keptByExcluded = Array.isArray(lineage.excludedUids) && lineage.excludedUids.length > 0;
+    if (kept.length || hadTombstones || keptByExcluded) {
+      for (const member of dropped) rememberDeletedLineageMember(lineage, member.uid, member.id);
+    }
+  }
+
+  for (const lineageId of Object.keys(config.sessions)) {
+    const lineage = config.sessions[lineageId];
+    if (lineage && Array.isArray(lineage.members) && lineage.members.length) continue;
+    // 空组也可能带着「这些账号已删除，别再复制回来」的排除名单与恢复墓碑。
+    // 把它们随空组删掉，下次切号就会把刚删的会话重新复制回来，也会让恢复
+    // 入口失去线索，所以只有完全裸的空组才删除。
+    const guarded = !!lineage && (
+      (Array.isArray(lineage.excludedUids) && lineage.excludedUids.length)
+      || (Array.isArray(lineage.deletedMembers) && lineage.deletedMembers.length)
+    );
+    if (guarded) continue;
+    if (plan) plan.lineages.push(lineageId);
+    delete config.sessions[lineageId];
+    if (config.targets && config.targets.sessions) delete config.targets.sessions[lineageId];
+    result.removedLineages++;
+    changed = true;
+  }
+
+  for (const uid of Object.keys(config.sessionIndex)) {
+    const index = config.sessionIndex[uid] || {};
+    for (const id of Object.keys(index)) {
+      const lineageId = String(index[id] || '');
+      if (config.sessions[lineageId]) continue;
+      if (plan) plan.indexes.push({ uid, id, lineageId });
+      delete index[id];
+      result.removedIndexes++;
+      changed = true;
+    }
+    if (!Object.keys(index).length) {
+      delete config.sessionIndex[uid];
+      changed = true;
+    }
+  }
+
+  for (const key of Object.keys(config.copies)) {
+    const mapping = config.copies[key];
+    const targetId = String(mapping && mapping.targetId || '').trim();
+    if (!targetId) continue;
+    let lineageId = '';
+    let targetUid = '';
+    let parsedKey = false;
+    try {
+      const parts = JSON.parse(key);
+      if (Array.isArray(parts) && parts.length === 2) {
+        lineageId = String(parts[0] || '');
+        targetUid = String(parts[1] || '');
+        parsedKey = true;
+      }
+    } catch (_) { /* 非法旧键不参与判断，和面板的可视范围保持一致。 */ }
+    // 解析不出组名的旧键无法对应到面板上任何一条可见记录，保留原样。
+    if (!parsedKey) continue;
+    const stale = !existing.has(targetId) || !config.sessions[lineageId];
+    if (!stale) continue;
+    if (plan) plan.copies.push({ lineageId, targetUid, targetId });
+    delete config.copies[key];
+    result.removedCopies++;
+    changed = true;
+  }
+
+  const duplicates = collectAutoCopyDuplicates(config);
+  const previousDuplicates = Array.isArray(config.duplicates) ? config.duplicates : [];
+  const duplicatesUnchanged = previousDuplicates.length === duplicates.length && previousDuplicates.every((item, index) => item
+    && String(item.lineageId) === duplicates[index].lineageId
+    && String(item.uid) === duplicates[index].uid
+    && String(item.id) === duplicates[index].id);
+  if (!duplicatesUnchanged) {
+    config.duplicates = duplicates;
+    changed = true;
+  }
+  if (changed && !dryRun) writeMeta(dataDir, meta);
+  result.changed = changed;
+  if (plan) result.plan = plan;
+  return result;
 }
 
 // 共享池切换账号后，把会话在自动同步元数据中的归属一起迁到目标账号，
@@ -2124,6 +2472,7 @@ function removeAutoCopySession(dataDir, uid, sessionId) {
     lineage.members = (lineage.members || []).filter((member) => !(member && member.uid === sourceUid && member.id === id));
     if (!lineage.members.length) {
       delete config.sessions[lineageId];
+      if (config.targets && config.targets.sessions) delete config.targets.sessions[lineageId];
       for (const key of Object.keys(config.copies)) {
         try {
           const parts = JSON.parse(key);
@@ -2427,6 +2776,7 @@ function removeAutoCopyAccount(dataDir, uid) {
     lineage.members = (lineage.members || []).filter((member) => !(member && member.uid === sourceUid && member.id === entry.sessionId));
     if (!lineage.members.length) {
       delete config.sessions[entry.lineageId];
+      if (config.targets && config.targets.sessions) delete config.targets.sessions[entry.lineageId];
       for (const key of Object.keys(config.copies)) {
         try {
           const parts = JSON.parse(key);
@@ -2729,6 +3079,7 @@ function updateMeta(dataDir, info, { preserveBinding = false } = {}) {
 
 // 「凭据不可验证时不覆盖可用备份」的日志去重：备份扫描 15 秒一轮，同一目标只记一次。
 let backupGuardLoggedAt = '';
+let backupFreshnessLoggedAt = '';
 
 /** 既有备份里还留着可直接发送的 token 吗？（解密不了就不算可用） */
 function authBackupHasUsableCredential(file) {
@@ -2739,6 +3090,32 @@ function authBackupHasUsableCredential(file) {
   } catch (_) {
     return false;
   }
+}
+
+/** 凭据新鲜度（只读时间字段，不返回令牌内容）；不可比较时返回 null。 */
+function authCredentialFreshness(info) {
+  if (!info || info.tokenUsable !== true) return null;
+  const auth = info.raw && info.raw.auth && typeof info.raw.auth === 'object' ? info.raw.auth : null;
+  if (!auth) return null;
+  const lastRefreshTime = Number(auth.lastRefreshTime) || 0;
+  const expiresAt = Number(auth.expiresAt) || 0;
+  if (!lastRefreshTime && !expiresAt) return null;
+  return {
+    lastRefreshTime,
+    expiresAt,
+    hasRefresh: !!(auth.refreshToken || auth.refresh_token),
+  };
+}
+
+/** 当前登录文件的凭据是否比既有备份更旧（含丢弃 refresh token 的降级）。 */
+function authBackupWouldRegress(existingInfo, incomingInfo) {
+  const existing = authCredentialFreshness(existingInfo);
+  const incoming = authCredentialFreshness(incomingInfo);
+  if (!existing || !incoming) return false;
+  if (existing.lastRefreshTime > incoming.lastRefreshTime) return true;
+  if (existing.lastRefreshTime === incoming.lastRefreshTime && existing.expiresAt > incoming.expiresAt) return true;
+  if (existing.hasRefresh && !incoming.hasRefresh && incoming.lastRefreshTime <= existing.lastRefreshTime) return true;
+  return false;
 }
 
 function backupAuthFile(dataDir, file, log = () => {}) {
@@ -2759,10 +3136,26 @@ function backupAuthFile(dataDir, file, log = () => {}) {
   if (info.credentialVerified === false && authBackupHasUsableCredential(dest)) {
     if (backupGuardLoggedAt !== dest) {
       backupGuardLoggedAt = dest;
-      log(`[sync] 跳过覆盖 ${info.uid}：当前登录文件凭据不可解密，既有备份仍可用（保留旧备份）`);
+      log(`[sync] 跳过覆盖 ${info.uid} 当前登录文件凭据不可解密 既有备份仍可用 保留旧备份`);
     }
     return info;
   }
+  // 保活刷新把新凭据写进备份后，原生登录文件可能仍是刷新前的旧快照（CodeDaddy 每
+  // 15 秒的 native-auth 备份就会把它回写）。旧凭据覆盖新凭据会让刚轮换的 token 当场
+  // 丢失、刷新状态签名失配并反复重刷，切换过去只剩即将作废的旧 refresh token。
+  // 两边都能解出有效凭据时，只允许用更新的那份覆盖备份（Issue #96）。
+  try {
+    if (fs.existsSync(dest)) {
+      const existing = parseAuthFile(dest, { strict: false, canonical: false });
+      if (authBackupWouldRegress(existing, info)) {
+        if (backupFreshnessLoggedAt !== dest) {
+          backupFreshnessLoggedAt = dest;
+          log(`[sync] 跳过覆盖 ${info.uid} 当前登录文件凭据较旧 保留更新的备份`);
+        }
+        return existing;
+      }
+    }
+  } catch (_) {}
   const tmp = dest + '.tmp';
   // [wd-compat] 密文信封原样落盘；需要查询/刷新时才在内存中解密。
   // 这样不会在 WorkDaddy 目录制造明文 token 副本，也能保留旧版明文 auth 文件。
@@ -2806,7 +3199,7 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   const meta = readMeta(dataDir);
   const record = meta.accounts[String(uid)] || {};
   const backup = authRecordFromJson(null, authJson);
-  if (!backup) throw new Error('备份文件认证数据无效，拒绝切换');
+  if (!backup) throw new Error('备份文件认证数据无效 拒绝切换');
   const sameChannel = (candidate) => {
     const expected = new Set([backup.authIssuer, backup.authDomain].filter(Boolean));
     return [candidate && candidate.authIssuer, candidate && candidate.authDomain]
@@ -2824,8 +3217,8 @@ function resolveAuthTarget(dataDir, uid, authJson) {
     const allowed = authSearchDirs();
     if (!allowed.some((dir) => sameDirectory(path.dirname(path.resolve(target)), dir))) throw new Error('登录文件目标路径无效');
     const existing = fs.existsSync(target) ? parseAuthFile(target) : null;
-    if (fs.existsSync(target) && !existing) throw new Error('登录文件目标不是当前客户端的有效认证文件，拒绝覆盖');
-    if (existing && !sameChannel(existing)) throw new Error('登录文件目标属于其他认证通道，拒绝覆盖');
+    if (fs.existsSync(target) && !existing) throw new Error('登录文件目标不是当前客户端的有效认证文件 拒绝覆盖');
+    if (existing && !sameChannel(existing)) throw new Error('登录文件目标属于其他认证通道 拒绝覆盖');
     return target;
   }
   const records = listAuthRecords();
@@ -2840,7 +3233,7 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   // legacy 账号（动态发现上线前备份）没有属于自己的文件记录，其唯一正确的落点就是
   // 官方固定登录文件（AUTH_FILE）；无论该文件当前是否被占用，用户显式切换即意图覆盖。
   if (legacyRecord && canonicalFile) return canonicalFile;
-  throw new Error('账号缺少已确认的登录文件名，拒绝猜测写入目标');
+  throw new Error('账号缺少已确认的登录文件名 拒绝猜测写入目标');
 }
 
 /** 账号展示顺序保存在 profile 元数据中，不改写登录备份格式。0 表示未排序，排在末尾。 */
@@ -3050,7 +3443,6 @@ function restoreAuthSnapshot(snapshot, options = {}) {
   const entries = Array.isArray(snapshot.files) && snapshot.files.length
     ? snapshot.files
     : (snapshot.file ? [{ file: snapshot.file, bytes: snapshot.bytes }] : []);
-  if (!entries.length) return { restored: false, file: snapshot.file || '' };
   const originals = new Map();
   let failed = 0;
   for (const item of entries) {
@@ -3073,6 +3465,7 @@ function restoreAuthSnapshot(snapshot, options = {}) {
   }
   // 切换目标账号时官方可能新建了登录文件。它们不在快照里，恢复后必须清掉，
   // 否则会比原登录文件更新，导致「已经恢复」但 currentAccount 仍指向临时账号。
+  // 原本未登录时 snapshot.files 为空，这一步同样必须执行，否则临时账号会被留在登录位。
   const removeUids = new Set((options.removeUids || []).map((uid) => String(uid)));
   if (removeUids.size) {
     for (const dir of authSearchDirs()) {
@@ -3089,7 +3482,7 @@ function restoreAuthSnapshot(snapshot, options = {}) {
       }
     }
   }
-  return { restored: failed === 0, file: snapshot.file, failed };
+  return { restored: failed === 0, file: snapshot.file || '', failed };
 }
 
 /** 永久删除某个账号的备份文件（不影响当前登录） */
@@ -3101,7 +3494,7 @@ function deleteAccount(dataDir, uid, log = () => {}) {
   if (current.file && !current.ambiguous) {
     const record = parseAuthFile(current.file, { strict: false });
     if (record && record.accountId === uid) {
-      throw new Error('不能删除当前登录的账号（请先退出登录或切换到其他账号）');
+      throw new Error('不能删除当前登录的账号 请先退出登录或切换到其他账号');
     }
   }
   migrateLegacyDataDir(dataDir);
@@ -3150,13 +3543,13 @@ function switchTo(dataDir, uid, log = () => {}) {
   const json = wdCompatDecryptAuthJson(JSON.parse(raw)); // [wd-compat] 校验前解密；写回仍用 raw 原字节
   const acct = json.account || (Array.isArray(json.accounts) && json.accounts[0]);
   if (!acct || accountIdentity(acct) !== uid) {
-    throw new Error('备份文件校验失败：uid 不匹配，已中止切换');
+    throw new Error('备份文件校验失败 uid 不匹配 已中止切换');
   }
   // 有意不在这里校验 token 能否解密：本地取不到 at-rest 密钥 ≠ 宿主读不懂这份备份。
   // 加上「token 必须可解」前置检查，会让取钥失败期间连账号切换都做不了。
   // 真正需要明文 token 的操作（发起会话、签到、刷新、导出）各自在取用处报错。
   const target = resolveAuthTarget(dataDir, uid, json);
-  if (!target) throw new Error('未找到该账号已记录的登录文件名，拒绝猜测写入目标');
+  if (!target) throw new Error('未找到该账号已记录的登录文件名 拒绝猜测写入目标');
   const tmp = target + '.wbswitch.tmp';
   try {
     fs.writeFileSync(tmp, raw, { mode: 0o600 });
@@ -3172,7 +3565,7 @@ function switchTo(dataDir, uid, log = () => {}) {
         `写入登录文件失败(${e.code || ''}): ${(e.message || e).toString().slice(0, 200)}`
       );
     }
-    log(`[switch] 直写失败(${e.code})，改用 osascript 委托写入`);
+    log(`[switch] 直写失败(${e.code}) 改用 osascript 委托写入`);
     const bridge = path.join(dataDir, '.auth-switch-bridge.tmp');
     const authBridge = target + '.wbswitch.tmp';
     const bridgeQ = bridge.replace(/"/g, '\\"');
@@ -3229,9 +3622,6 @@ module.exports = {
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
-  readModelsFile,
-  writeModelsFile,
-  writeModelBackup,
   AUTH_FILE,
   authDir,
   safeAuthFileName,
@@ -3255,22 +3645,7 @@ module.exports = {
   migrateLegacyDataDir,
   accountsDir,
   metaFile,
-  workbuddyModelsFile,
-  modelBackupsDir,
-  maskApiKey,
-  sanitizeModel,
   checkinDisplayValue,
-  listOfficialModels,
-  readOfficialModel,
-  readModelBackup,
-  deleteOfficialModels,
-  listModelBackups,
-  backupOfficialModel,
-  copyModelBackup,
-  editModelBackup,
-  deleteModelBackups,
-  enableModelBackup,
-  importModels,
   logFile,
   backupPath,
   migrateAccountIdentities,
@@ -3286,6 +3661,7 @@ module.exports = {
   resolveSessionSpace,
   spacePathKey,
   readAutoCopyConfig,
+  invalidateAutoCopyConfigCache,
   getAutoCopyConfigStats,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
@@ -3293,6 +3669,11 @@ module.exports = {
   writeSharedSessionPool,
   setAutoCopyRule,
   setAutoCopyAllSessions,
+  setAutoCopySettings,
+  setAutoCopyMode,
+  setAutoCopyTargets,
+  resolveAutoCopyTargets,
+  autoCopyTargetAllows,
   isAutoCopySessionSelected,
   getAutoCopySession,
   getAutoCopySessionMembers,
@@ -3303,8 +3684,11 @@ module.exports = {
   normalizeAutoCopyLineages,
   mergeAutoCopyLineages,
   addAutoCopySessionMember,
+  setAutoCopySessionMemberAndMapping,
+  mutateAutoCopyConfig,
   removeAutoCopySessionMember,
   removeAutoCopyLineageMembers,
+  pruneAutoCopyStaleEntries,
   adoptAutoCopySessions,
   moveAutoCopySession,
   removeAutoCopySession,
@@ -3325,4 +3709,5 @@ module.exports = {
   snapshotAuthFile,
   restoreAuthSnapshot,
   deleteAccount,
+  recoverCorruptMetaFromBackup,
 };

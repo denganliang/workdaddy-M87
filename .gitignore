@@ -1,6 +1,8 @@
 # 运行时与安装产物（可重新获取或构建）
 scripts/runtime/
 *.exe
+# 构建必需的第三方二进制，随源码携带（electron/rcedit，供自定义图标功能改写 exe 图标资源）
+!scripts/rcedit-x64.exe
 *.msi
 *.dmg
 *.zip
@@ -44,10 +46,17 @@ scratch-*.js
 diag-*.js
 measure-*.js
 *.scratch.js
+# 根目录的一次性截图与诊断脚本（docs/screenshots/ 下的正式截图不受影响）
+/shot-*.png
+/tmp-*
+/diag-*
+/measure-*
 
 # 便携包产物（由 build-win-zip.sh 生成，仓库内用 scripts/ 下的同名入口）
 /Start-WorkDaddy.cmd
 /Stop-WorkDaddy.cmd
+/Start-CodeDaddyCN.cmd
+/Stop-CodeDaddyCN.cmd
 WorkDaddy.portable
 scripts/WorkDaddy.ico
 
@@ -59,6 +68,8 @@ scripts/WorkDaddy.ico
 !.githooks/
 !.githooks/**
 
-# Markdown 文档：仅 README 入库；spec、审查/修复报告等本地文档不纳入版本控制
+# Markdown 文档：仅 README 与版本发布说明入库；spec、审查/修复报告等本地文档不纳入版本控制
 *.md
 !README.md
+!docs/releases/
+!docs/releases/*.md

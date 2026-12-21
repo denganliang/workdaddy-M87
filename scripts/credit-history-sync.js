@@ -50,12 +50,15 @@ function createCreditHistorySync(options) {
     const at = clock().getTime();
     if (!force && lastPersistAt && at - lastPersistAt < persistIntervalMs) return;
     lastPersistAt = at;
-    const tmp = options.cacheFile + '.tmp';
+    const tmp = options.cacheFile + '.tmp-' + process.pid + '-' + randomUUID().slice(0, 8);
     try {
       fs.mkdirSync(path.dirname(options.cacheFile), { recursive: true, mode: 0o700 });
       fs.writeFileSync(tmp, JSON.stringify({ version: CREDIT_HISTORY_CACHE_VERSION, daily: Array.from(cache.values()) }), { mode: 0o600 });
       fs.renameSync(tmp, options.cacheFile);
-    } catch (_) { /* In-memory results remain usable if disk is unavailable. */ }
+    } catch (_) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      /* In-memory results remain usable if disk is unavailable. */
+    }
   }
   let job = null;
   let completion = Promise.resolve({ running: false });
@@ -67,7 +70,7 @@ function createCreditHistorySync(options) {
       job.accounts.map(a => a.uid).sort().join(',') === selected.map(a => a.uid).sort().join(',');
     if (job && job.running) {
       if (sameScope) return status();
-      const error = new Error('另一个积分查询正在进行，请稍后重试');
+      const error = new Error('另一个积分查询正在进行 请稍后重试');
       error.status = 409;
       throw error;
     }
@@ -151,8 +154,8 @@ function createCreditHistorySync(options) {
           active.synced++;
         } catch (error) {
           const text = String(error && error.message || '');
-          const reason = /401|403|凭据|accessToken|token/i.test(text) ? '登录身份过期或不可用，请重新登录后重试' :
-            /超时|timeout/i.test(text) ? '请求超时，请稍后重试' : '记录未完整获取，请稍后重试';
+          const reason = /401|403|凭据|accessToken|token/i.test(text) ? '登录身份过期或不可用 请重新登录后重试' :
+            /超时|timeout/i.test(text) ? '请求超时 请稍后重试' : '记录未完整获取 请稍后重试';
           active.failures.push({ uid: account.uid, nickname: account.nickname, error: reason });
         }
         active.daily = readDaily();

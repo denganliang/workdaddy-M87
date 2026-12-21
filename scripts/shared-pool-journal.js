@@ -139,7 +139,7 @@ function readJournal(appDataDir) {
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    const wrapped = new Error('共享池去重 journal 内容损坏，无法解析');
+    const wrapped = new Error('共享池去重 journal 内容损坏 无法解析');
     wrapped.code = 'EBADJOURNAL';
     wrapped.cause = error;
     throw wrapped;
@@ -185,7 +185,7 @@ function advanceJournal(appDataDir, stage, patch = {}) {
   const nextStage = text(stage);
   if (!STAGES.includes(nextStage)) throw new Error('共享池去重 journal 未知阶段: ' + nextStage);
   const journal = readJournal(appDataDir);
-  if (!journal) throw new Error('共享池去重 journal 不存在，无法推进到 ' + nextStage);
+  if (!journal) throw new Error('共享池去重 journal 不存在 无法推进到 ' + nextStage);
   const allowed = TRANSITIONS[journal.stage] || [];
   if (!allowed.includes(nextStage)) {
     throw new Error('共享池去重 journal 不能从 ' + journal.stage + ' 推进到 ' + nextStage);
@@ -207,9 +207,9 @@ function markJournalFailure(appDataDir, stage, error) {
     throw new Error('共享池去重 journal 失败阶段无效: ' + failureStage);
   }
   const journal = readJournal(appDataDir);
-  if (!journal) throw new Error('共享池去重 journal 不存在，无法标记失败');
-  if (journal.stage === 'COMPLETED') throw new Error('共享池去重 journal 已完成，不能标记失败');
-  if (journal.error) throw new Error('共享池去重 journal 已标记过失败，不能重复标记');
+  if (!journal) throw new Error('共享池去重 journal 不存在 无法标记失败');
+  if (journal.stage === 'COMPLETED') throw new Error('共享池去重 journal 已完成 不能标记失败');
+  if (journal.error) throw new Error('共享池去重 journal 已标记过失败 不能重复标记');
   const message = error && error.message ? error.message : String(error || '未知错误');
   const next = Object.assign({}, journal, {
     stage: failureStage,
@@ -263,8 +263,8 @@ function quarantineCorruptJournal(appDataDir, target) {
 
 function recoveryReason(journal) {
   const stage = journal && journal.stage ? journal.stage : '未知';
-  const detail = journal && journal.error && journal.error.message ? '：' + journal.error.message : '';
-  return '上次共享池去重未完成（阶段 ' + stage + '）' + detail + '，请使用「恢复备份」完成恢复';
+  const detail = journal && journal.error && journal.error.message ? ' ' + journal.error.message : '';
+  return '上次共享池去重未完成 阶段 ' + stage + detail + ' 请使用恢复备份完成恢复';
 }
 
 /**
@@ -289,8 +289,8 @@ function inspectJournal(appDataDir) {
         return {
           recoveryRequired: true,
           journal: null,
-          reason: '检测到上次共享池去重留下的损坏 journal 记录（' + path.basename(corrupt[0]) +
-            '），请使用「恢复备份」完成恢复',
+          reason: '检测到上次共享池去重留下的损坏 journal 记录 ' + path.basename(corrupt[0]) +
+            ' 请使用恢复备份完成恢复',
         };
       }
       return { recoveryRequired: false, journal: null, reason: '' };
@@ -298,7 +298,7 @@ function inspectJournal(appDataDir) {
     return {
       recoveryRequired: true,
       journal: null,
-      reason: '共享池去重 journal 无法读取，请使用「恢复备份」完成恢复',
+      reason: '共享池去重 journal 无法读取 请使用恢复备份完成恢复',
     };
   }
   let journal;
@@ -309,8 +309,8 @@ function inspectJournal(appDataDir) {
     return {
       recoveryRequired: true,
       journal: null,
-      reason: '共享池去重 journal 已损坏，请使用「恢复备份」完成恢复' +
-        (kept ? '（损坏文件已保留为 ' + path.basename(kept) + '）' : ''),
+      reason: '共享池去重 journal 已损坏 请使用恢复备份完成恢复' +
+        (kept ? ' 损坏文件已保留为 ' + path.basename(kept) : ''),
     };
   }
   if (!journal || typeof journal !== 'object' || Array.isArray(journal) || !STAGES.includes(journal.stage)) {
@@ -318,8 +318,8 @@ function inspectJournal(appDataDir) {
     return {
       recoveryRequired: true,
       journal: null,
-      reason: '共享池去重 journal 格式无效，请使用「恢复备份」完成恢复' +
-        (kept ? '（损坏文件已保留为 ' + path.basename(kept) + '）' : ''),
+      reason: '共享池去重 journal 格式无效 请使用恢复备份完成恢复' +
+        (kept ? ' 损坏文件已保留为 ' + path.basename(kept) : ''),
     };
   }
   if (journal.stage === 'COMPLETED') {
@@ -417,6 +417,7 @@ function verifyMessageSnapshots(snapshots, dataRoot = '') {
 
 module.exports = {
   JOURNAL_FILE_NAME,
+  STAGES,
   journalPath,
   startJournal,
   advanceJournal,

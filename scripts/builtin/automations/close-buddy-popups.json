@@ -1,13 +1,14 @@
 {
   "schemaVersion": 1,
   "id": "buddy-fuel-station-close-on-account-switch",
-  "revision": 3,
+  "revision": 4,
   "upgradeFromContentHashes": [
     "7409d4d92618b59326e56629f4d9ba804ae30a4e36d7d5ed156042b9a3a744bd",
-    "9c47a98a2fd9e50263290126ea3702df05d690f950b097a4a61871b6cd7bce77"
+    "9c47a98a2fd9e50263290126ea3702df05d690f950b097a4a61871b6cd7bce77",
+    "1db975d046030fac0e55f6fa822cfcf26c1347bb013fea2c7602417543f613e3"
   ],
   "name": "页面就绪后自动关闭首页弹窗",
-  "description": "页面就绪后立即检查首页弹窗与运营位，每 300 毫秒补查，持续约 30 秒；重新出现的弹窗继续关闭，快速切换账号时重新检测新页面。",
+  "description": "页面就绪后立即检查首页弹窗与运营位 每 300 毫秒补查 持续约 30 秒 重新出现的弹窗继续关闭 快速切换账号时重新检测新页面",
   "enabled": true,
   "trigger": {
     "type": "pageReady",
@@ -53,7 +54,7 @@
               "op": "notify.toast",
               "id": "fuel-close",
               "level": "success",
-              "message": "识别到 Buddy 加油站弹窗，已关闭"
+              "message": "识别到 Buddy 加油站弹窗 已关闭"
             }
           ],
           "onError": []
@@ -85,7 +86,7 @@
               "op": "notify.toast",
               "id": "playbooks-close",
               "level": "success",
-              "message": "已关闭相关玩法推荐，今日不再展示"
+              "message": "已关闭相关玩法推荐 今日不再展示"
             }
           ],
           "onError": []
@@ -131,7 +132,7 @@
               "op": "notify.toast",
               "id": "growth-close",
               "level": "success",
-              "message": "已关闭「做任务赢积分好礼」入口"
+              "message": "已关闭做任务赢积分好礼入口"
             }
           ],
           "onError": []

@@ -213,12 +213,64 @@ test('本产品官方 Origin 与 loopback 放行，跨产品来源拒绝', () =>
   assert.equal(custom.isAllowedApiOrigin('https://www.workbuddy.cn'), false);
 });
 
+test('新增写接口与恢复接口都走统一本地鉴权，不能进入公开免 token 名单', () => {
+  const start = daemon.indexOf('const PUBLIC_API_PATHS = new Set([');
+  const authEnd = daemon.indexOf('\n}', daemon.indexOf('function isApiRequestAuthorized(req, p)')) + 2;
+  assert.ok(start > 0 && authEnd > start, '鉴权实现必须可定位');
+  const sandbox = { URL, Buffer, crypto: require('node:crypto'), PROFILE: { id: 'workbuddy-cn', customTarget: false, apiHost: 'https://www.workbuddy.cn' }, API_TOKEN: 'token-abc' };
+  vm.createContext(sandbox);
+  vm.runInContext(daemon.slice(start, authEnd) + '\nthis.isApiRequestAuthorized = isApiRequestAuthorized; this.PUBLIC_API_PATHS = PUBLIC_API_PATHS;', sandbox);
+  assert.deepEqual([...sandbox.PUBLIC_API_PATHS].sort(), ['/api/about', '/api/about/', '/api/status', '/api/update-check', '/api/update-status'],
+    '公开免 token 名单只允许只读状态接口，新增写接口不能加入');
+  const token = { 'x-workdaddy-token': 'token-abc' };
+  for (const [method, pathname] of [
+    ['POST', '/api/sessions/recovery'],
+    ['GET', '/api/sessions/recovery'],
+    ['POST', '/api/sessions/connection'],
+    ['POST', '/api/sessions/sync-settings'],
+    ['POST', '/api/sessions/cleanup-empty'],
+    ['POST', '/api/sessions/duplicates/prune'],
+    ['POST', '/api/automations/session-retention'],
+    ['POST', '/api/official-automations/run-now'],
+    ['POST', '/api/client-temp'],
+    ['POST', '/api/storage/client-temp/cleanup'],
+    ['POST', '/api/storage/logs/cleanup'],
+    ['POST', '/api/storage/backups/cleanup'],
+  ]) {
+    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: {} }, pathname), false, pathname + ' 无 token 必须 401');
+    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: token }, pathname), true, pathname + ' 带 token 应放行');
+    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: { origin: 'https://evil.example', ...token } }, pathname), false, pathname + ' 跨域来源带 token 也必须拒绝');
+  }
+  // 路由本身必须存在，且都在 handleApi 统一鉴权之后注册。
+  const authPos = daemon.indexOf('if (!isApiRequestAuthorized(req, p)) {');
+  assert.ok(authPos > 0);
+  for (const route of [
+    "req.method === 'POST' && p === '/api/sessions/recovery'",
+    "req.method === 'GET' && p === '/api/sessions/recovery'",
+    "req.method === 'POST' && p === '/api/sessions/connection'",
+    "if (p === '/api/sessions/sync-settings') {",
+    "req.method === 'POST' && p === '/api/sessions/cleanup-empty'",
+    "req.method === 'POST' && p === '/api/sessions/duplicates/prune'",
+    "req.method === 'POST' && p === '/api/automations/session-retention'",
+    "req.method === 'POST' && p === '/api/official-automations/run-now'",
+    "req.method === 'POST' && p === '/api/client-temp'",
+    "req.method === 'POST' && p === '/api/storage/client-temp/cleanup'",
+    "req.method === 'POST' && p === '/api/storage/logs/cleanup'",
+    "req.method === 'POST' && p === '/api/storage/backups/cleanup'",
+  ]) {
+    const pos = daemon.indexOf(route);
+    assert.ok(pos > authPos, '路由必须存在且位于统一鉴权之后: ' + route);
+  }
+});
+
 test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程', () => {
   const start = workflow.indexOf('smoke-portable:');
   assert.ok(start > 0, 'release-windows.yml 必须包含 smoke-portable job');
   const job = workflow.slice(start);
   assert.match(job, /continue-on-error: true/, '冒烟失败不能阻塞发布');
-  assert.match(job, /needs: release/);
+  // 已发布版本的推送不会产出构建产物，冒烟必须整段跳过而不是空跑后退出 1。
+  assert.match(job, /needs: \[plan, release\]/);
+  assert.match(job, /if: needs\.plan\.outputs\.release == 'true'/);
   assert.match(job, /download-artifact@v4/);
   assert.match(job, /smoke-portable\.ps1/);
 
@@ -236,3 +288,17 @@ test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程'
   assert.match(workflow, /期望 12 个发布资产/);
   assert.match(workflow, /\$zips\.Count -ne 6/);
 });
+// 安全回归：模型管理（含探测/reveal/脱敏）已从源码移除后，通用诊断 PII 脱敏仍须留在服务端。
+// 模型探测的 SSRF 闸门与 apiKey 脱敏断言随 /api/models 与 lib 模型函数一并移除。
+test('诊断不再落 accountSnapshot PII', () => {
+  assert.match(daemon, /accountSnapshot\|oneidAccountId\|enterpriseId/, '诊断脱敏必须覆盖 accountSnapshot 身份字段');
+});
+
+// 更新包解包前必须校验条目，杜绝 zip-slip。
+test('apply-update.ps1 在 Expand-Archive 前校验 zip 条目', () => {
+  const apply = fs.readFileSync(path.join(root, 'scripts', 'apply-update.ps1'), 'utf8');
+  assert.match(apply, /ZipFile\]::OpenRead/, '必须先读取条目清单');
+  assert.match(apply, /非法路径条目/, '绝对路径和 .. 条目必须拒绝');
+  assert.ok(apply.indexOf('OpenRead') < apply.indexOf('Expand-Archive -LiteralPath'), '校验必须在解包之前');
+});
+

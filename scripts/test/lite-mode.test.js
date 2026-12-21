@@ -39,7 +39,7 @@ test('低负载模式默认关闭，只能手动开启', () => {
   assert.match(injectSource, /id="wbs-lite-mode"[^>]*aria-describedby="wbs-lite-help"/, '面板必须有带说明的开关');
   assert.match(injectSource, /setLiteMode\(this\.checked\)/, '拨动开关必须直接生效');
   // 文案四个产品完全一致，标题右侧不再挂提示小字。
-  assert.match(injectSource, /id="wbs-lite-help">关闭毛玻璃，动画与视频壁纸，后台轮询降低频率<\/div>/, '说明文案必须四产品统一');
+  assert.match(injectSource, /id="wbs-lite-help">关闭毛玻璃 动画与视频壁纸 后台轮询降低频率<\/div>/, '说明文案必须四产品统一');
   assert.match(injectSource, /for="wbs-lite-mode">低负载模式<\/label>/, '标题右侧不允许再挂提示小字');
   assert.doesNotMatch(injectSource, /多会话并行或内存紧张时开启/, '旧的提示小字已删除');
   assert.doesNotMatch(injectSource, /默认关闭，随时可关/, '旧的说明文案已删除');
@@ -150,7 +150,7 @@ test('新增 UI 的秒级刷新与空闲扫描有降频与可见性保护', () =
   assert.match(injectSource, /function syncConversationUsage\(force\)[\s\S]{0,700}document\.visibilityState === 'hidden'/, '隐藏时整链路停摆');
   assert.match(injectSource, /wbsLiteModeActive\(\) && tickNow - \(conversationUsage\.tickAt \|\| 0\) < 2000/, '低负载秒表降到 2 秒');
   assert.match(injectSource, /wbsLiteModeActive\(\)\) return;/, '星尘逐颗写样式在低负载下必须早退');
-  assert.match(injectSource, /wbsLiteModeActive\(\) \? 5000 : 2000/, 'fiber 读数缓存在低负载下放宽');
+  assert.match(injectSource, /function usageOfficialCacheTtl\(\)[\s\S]{0,160}wbsLiteModeActive\(\)\) return 5000/, 'fiber 读数缓存在低负载下放宽');
   assert.match(injectSource, /function invalidateUsagePerfCaches\(\)/, '切换低负载时必须失效滑条/读数缓存');
   // 低负载下连 40 个纯装饰节点都不创建，关闭低负载后再按需补建。
   assert.match(injectSource, /if \(!wbsLiteModeActive\(\)\) buildUsageStars\(stars\);/, '低负载不创建星尘节点');

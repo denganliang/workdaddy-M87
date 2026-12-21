@@ -142,7 +142,8 @@
       if (message.messageType === 'user') {
         // 过滤发送中的临时消息：只有 requestId（req-* 前缀）而无真实服务端 id 的 user 消息，
         // 在 DOM/消息流里没有可定位的帧（5.4.4 发送中 pending 消息不落虚拟列表），跳过不建 turn。
-        var realId = message.id ? String(message.id) : '';
+        var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+        var realId = message.id ? String(message.id) : (extra.messageId ? String(extra.messageId) : '');
         var reqId = message.requestId ? String(message.requestId) : '';
         if (!realId && /^req-/.test(reqId)) continue;
         var messageId = realId || reqId || ('message-' + i);
@@ -315,10 +316,16 @@
     var currentSurface = surface || findMessageNavigationSurface(doc);
     if (!currentSurface) return null;
     try {
-      var conversationId = currentSurface.conversationElement.getAttribute &&
-        currentSurface.conversationElement.getAttribute('data-root-id');
+      var conversationEl = currentSurface.conversationElement && currentSurface.conversationElement.closest
+        ? currentSurface.conversationElement.closest('.cr-document[data-root-id]')
+        : null;
+      var conversationId = (currentSurface.conversationElement.getAttribute &&
+        currentSurface.conversationElement.getAttribute('data-root-id')) ||
+        (conversationEl && conversationEl.getAttribute('data-root-id')) ||
+        getSelectedConversationId(doc);
       var controllerRoots = [
         currentSurface.conversationElement,
+        conversationEl,
         currentSurface.scrollElement,
         doc.querySelector('.conversation-shell'),
         doc.querySelector('#root > div'),
@@ -330,7 +337,9 @@
       var navigationHandle = navigationHandleFromFiber(currentSurface.scrollElement) ||
         navigationHandleFromFiber(currentSurface.viewportElement) ||
         navigationHandleFromFiber(currentSurface.contentElement);
-      if (!controller || !navigationHandle) return null;
+      // 宿主没有暴露 scrollToMessage 句柄时仍返回适配器：轮次列表来自 controller，
+      // 点击跳转由 DOM 消息节点兜底定位，不能因为没有句柄就整条导航消失。
+      if (!controller) return null;
       return {
         controller: controller,
         messageStore: controller.messageStore,

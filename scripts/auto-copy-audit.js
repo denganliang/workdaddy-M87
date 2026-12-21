@@ -7,11 +7,20 @@
 // config: { sessions, copies, sessionIndex }
 //   sessions — lineageId -> { enabled, members: [{ uid, id }] }
 //   copies   — JSON key [lineageId, targetUid] -> { targetId, ... }
-// rows: [{ id, user_id, title, custom_title, updated_at }]
+// rows: [{ id, user_id, title, custom_title, updated_at, deleted_at }]
 const MAX_ITEMS = 200;
 
 function text(value) {
   return value == null ? '' : String(value).trim();
+}
+
+// 会话行有三种状态，面板必须分开处理：live 仍可合并；deleted 是官方软删，
+// 可恢复且不算重复；missing 是硬删后的残留，只该被清理，不该被当成副本。
+function rowState(row) {
+  if (!row) return 'missing';
+  const deletedAt = row.deleted_at;
+  if (deletedAt == null || deletedAt === '' || deletedAt === 0 || deletedAt === '0') return 'live';
+  return 'deleted';
 }
 
 function lineageMembers(lineage) {
@@ -45,9 +54,13 @@ function auditAutoCopyConfig(config, rows) {
   let memberCount = 0;
   let duplicateMemberCount = 0;
   let missingTargetCount = 0;
+  let deletedTargetCount = 0;
   let inconsistentMappingCount = 0;
+  let softDeletedMemberCount = 0;
+  let staleMemberCount = 0;
   const duplicateMembers = [];
   const missingTargets = [];
+  const staleMembers = [];
   const inconsistentMappings = [];
 
   for (const lineageId of Object.keys(sessions)) {
@@ -58,8 +71,17 @@ function auditAutoCopyConfig(config, rows) {
       const uid = text(member && member.uid);
       const id = text(member && member.id);
       if (!uid || !id) continue;
+      const state = rowState(rowById.get(id));
+      if (state === 'missing') {
+        staleMemberCount++;
+        if (staleMembers.length < MAX_ITEMS) staleMembers.push({ lineageId, uid, id });
+        continue;
+      }
+      // 软删成员可恢复，但不是「同一账号下的第二份活副本」，不能算重复组；
+      // 把软删副本并列成重复会让去重后的池永远显示还剩重复。
+      if (state === 'deleted') { softDeletedMemberCount++; continue; }
       if (!byUid.has(uid)) byUid.set(uid, []);
-      byUid.get(uid).push(member);
+      byUid.get(uid).push({ member, state });
     }
     for (const [uid, group] of byUid) {
       if (group.length < 2) continue;
@@ -68,16 +90,17 @@ function auditAutoCopyConfig(config, rows) {
       duplicateMembers.push({
         lineageId,
         uid,
-        ids: group.map((member) => text(member.id)),
-        members: group.map((member) => {
-          const id = text(member.id);
+        ids: group.map((entry) => text(entry.member.id)),
+        members: group.map((entry) => {
+          const id = text(entry.member.id);
           const row = rowById.get(id);
           return {
             id,
             title: row ? text(row.title) : '',
             customTitle: row ? text(row.custom_title) : '',
             updatedAt: row ? row.updated_at : '',
-            exists: !!row,
+            exists: entry.state === 'live',
+            state: entry.state,
           };
         }),
       });
@@ -92,12 +115,15 @@ function auditAutoCopyConfig(config, rows) {
     const parsed = parseMappingKey(key);
     if (!parsed) continue;
     const { lineageId, targetUid } = parsed;
-    const row = rowById.get(targetId);
-    if (!row) {
+    const state = rowState(rowById.get(targetId));
+    if (state === 'missing') {
       missingTargetCount++;
       if (missingTargets.length < MAX_ITEMS) missingTargets.push({ lineageId, targetUid, targetId });
       continue;
     }
+    // 软删目标仍在会话表里，能在回收站恢复；这类映射不能报成「目标不存在」，
+    // 也不该被当成失效记录清掉。
+    if (state === 'deleted') { deletedTargetCount++; continue; }
     const members = lineageMembers(sessions[lineageId]);
     const isMember = members.some((member) => text(member && member.uid) === targetUid && text(member && member.id) === targetId);
     if (!isMember) {
@@ -114,10 +140,14 @@ function auditAutoCopyConfig(config, rows) {
       members: memberCount,
       duplicateMembers: duplicateMemberCount,
       missingTargets: missingTargetCount,
+      deletedTargets: deletedTargetCount,
       inconsistentMappings: inconsistentMappingCount,
+      softDeletedMembers: softDeletedMemberCount,
+      staleMembers: staleMemberCount,
     },
     duplicateMembers,
     missingTargets,
+    staleMembers,
     inconsistentMappings,
   };
 }

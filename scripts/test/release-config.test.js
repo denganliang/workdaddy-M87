@@ -26,7 +26,7 @@ function resolvePython() {
 }
 
 const PYTHON = resolvePython();
-const SKIP_NO_PYTHON = '未找到可用的 Python，跳过构建 staging 测试（CI 会执行）';
+const SKIP_NO_PYTHON = '未找到可用的 Python 跳过构建 staging 测试（CI 会执行）';
 
 function resolveBash() {
   const candidates = [];
@@ -45,7 +45,7 @@ function resolveBash() {
 }
 
 const BASH = resolveBash();
-const SKIP_NO_BASH = '未找到可用的 Bash（已优先探测 Git Bash），跳过 Bash 契约测试（CI 会执行）';
+const SKIP_NO_BASH = '未找到可用的 Bash（已优先探测 Git Bash） 跳过 Bash 契约测试（CI 会执行）';
 
 function source(name) {
   return fs.readFileSync(path.join(ROOT, name), 'utf8');

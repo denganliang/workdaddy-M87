@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { createHash } = require('node:crypto');
+const { resolveOwnerAt } = require('./session-owner-ledger.js');
 
 const TOKEN_FIELDS = {
   input: ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens'],
@@ -136,7 +137,7 @@ function timestampValue(value, fallback) {
   return fallback;
 }
 
-const CACHE_VERSION = 10;
+const CACHE_VERSION = 11;
 // 活跃热力图按最近一年取数，保留期与缓存 cutoff 都要覆盖 366 天（含闰年）。
 const MAX_CACHE_DAYS = 366;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -168,6 +169,9 @@ function parseRecords(root, options = {}) {
   const parseErrorFiles = new Set();
   for (const file of files) {
     const relative = path.relative(root, file).split(path.sep).join('/');
+    // 子智能体的正文另存在 <sessionId>/subagents/agent-*.jsonl：记录自带的是子会话 id，
+    // 归属要跟父会话走，否则这段消耗既算不到模型周期额度里，也认不回账号。
+    const subagentParent = options.subagentParentSession ? options.subagentParentSession(file) : '';
     if (options.skipUnchanged && options.knownFileState && options.knownFileState[relative]) {
       try {
         const stat = fs.statSync(file);
@@ -206,6 +210,9 @@ function parseRecords(root, options = {}) {
       if (!(input || output || cacheRead || cacheWrite)) continue;
       const model = findText(record, ['model', 'modelName', 'model_id', 'modelId']) || findText(usage, ['model', 'modelName', 'model_id', 'modelId']);
       const account = findText(record, ['accountUid', 'accountId', 'uid', 'userId']) || findText(usage, ['accountUid', 'accountId', 'uid', 'userId']);
+      // 同一次请求的账单 ID：积分记录里带着真实账号，用来做记录级归属。
+      const requestId = findText(record, ['conversationRequestId', 'conversation_request_id', 'requestId', 'request_id'])
+        || findText(usage, ['conversationRequestId', 'requestId', 'request_id']);
       // Imports/copies preserve the entire JSONL row. Hash the whole record,
       // not just requestId or token totals: a request can have multiple usage
       // rows, and different calls can have identical token counts. Only the
@@ -216,9 +223,10 @@ function parseRecords(root, options = {}) {
       records.push({
         key: digest + ':' + occurrence,
         file: relative,
-        sourceSession: (['sessionId', 'conversationId', 'session_id', 'conversation_id']
+        sourceSession: (subagentParent || ['sessionId', 'conversationId', 'session_id', 'conversation_id']
           .map(field => record[field]).find(value => typeof value === 'string' && value.trim()) || (options.sourceSession && options.sourceSession(file)) || '').trim(),
         timestamp,
+        requestId,
         model: model || '',
         account: account || '',
         input,
@@ -238,6 +246,45 @@ function sessionAccount(options, id) {
   return String((accounts instanceof Map ? accounts.get(id) : accounts && accounts[id]) || '').trim();
 }
 
+// 会话归属时间段由 credit-usage-store 维护：切号会改写 sessions.user_id，
+// 只有这里记录的「当时属于哪个账号」才是历史事实。
+function ownerPeriodsOf(options, id) {
+  const periods = options.ownerPeriods;
+  if (!periods || !id) return null;
+  const list = periods instanceof Map ? periods.get(id) : periods[id];
+  return Array.isArray(list) && list.length ? list : null;
+}
+
+// 自动同步的 lineage 记下了同一段会话曾属于哪些账号。只有唯一账号时才算证据；
+// 多账号说明这是跨账号副本，不能据此刻意挑一个。
+function lineageOwnerOf(options, id) {
+  if (!id) return '';
+  const owners = options.lineageOwners;
+  if (!owners) return '';
+  const list = owners instanceof Map ? owners.get(id) : owners[id];
+  const uids = Array.isArray(list) ? Array.from(new Set(list.map((uid) => String(uid || '').trim()).filter(Boolean))) : [];
+  return uids.length === 1 ? uids[0] : '';
+}
+
+// 请求级归属：积分记录里的 uid 是「这次请求当时用的账号」，服务端写入，
+// 与 sessions.user_id 无关。共享池迁移改写会话归属时它不会被改，因此这是
+// 比会话归属更强的证据；命中就直接采用，不再往下推断。
+function requestOwnerOf(options, requestId) {
+  if (!requestId) return '';
+  const owners = options.requestOwners;
+  if (!owners) return '';
+  const uid = owners instanceof Map ? owners.get(requestId) : owners[requestId];
+  return String(uid || '').trim();
+}
+
+// 归属时间段是历史证据：命中就按当时的账号算，没命中也不许退回当前归属——
+// 「有归属记录但时间不在覆盖范围内」等于未知，必须记成未归属。
+function resolveSessionOwner(options, sessionId, timestamp) {
+  const periods = ownerPeriodsOf(options, sessionId);
+  if (!periods) return { account: '', decided: false };
+  return { account: resolveOwnerAt(periods, timestamp), decided: true };
+}
+
 function distinctRecords(records, options = {}) {
   const accountIds = new Set((options.accountOptions || [])
     .map(item => String(item && (item.uid || item.account) || '').trim()).filter(Boolean));
@@ -248,11 +295,31 @@ function distinctRecords(records, options = {}) {
     // to the destination. Missing/ambiguous provenance must not invent usage
     // for whichever account happens to own the first copy in directory order.
     let account = record.account;
-    if (!account && record.sourceSession) account = sessionAccount(options, record.sourceSession);
-    if (!account && !record.sourceSession) {
-      account = sessionAccount(options, path.posix.basename(record.file, '.jsonl'));
-      if (!account) account = record.file.split('/').map(part => part.replace(/\.jsonl$/i, ''))
-        .find(part => accountIds.has(part)) || '';
+    let decided = false;
+    // 请求级证据优先：同一次请求在账单里只有一个账号，与哪份会话副本先被读到无关。
+    if (!account && record.requestId) {
+      const owner = requestOwnerOf(options, record.requestId);
+      if (owner) { account = owner; decided = true; }
+    }
+    if (!account && record.sourceSession) {
+      const resolved = resolveSessionOwner(options, record.sourceSession, record.timestamp);
+      account = resolved.account;
+      decided = resolved.decided;
+    }
+    if (!account && !decided && record.sourceSession) {
+      account = sessionAccount(options, record.sourceSession) || lineageOwnerOf(options, record.sourceSession);
+    }
+    if (!account && !decided && !record.sourceSession) {
+      const basename = path.posix.basename(record.file, '.jsonl');
+      const resolved = resolveSessionOwner(options, basename, record.timestamp);
+      account = resolved.account;
+      decided = resolved.decided;
+      if (!account && !decided) {
+        account = sessionAccount(options, basename);
+        if (!account) account = record.file.split('/').map(part => part.replace(/\.jsonl$/i, ''))
+          .find(part => accountIds.has(part)) || '';
+        if (!account) account = lineageOwnerOf(options, basename);
+      }
     }
     let item = distinct.get(record.key);
     if (!item) {
@@ -313,6 +380,7 @@ function aggregateRecords(records, options = {}) {
   const byDay = new Map();
   const byModel = new Map();
   const byAccount = new Map();
+  const unattributed = { total: 0, calls: 0 };
   for (const record of records) {
     if (!record || record.timestamp < bounds.from || record.timestamp > bounds.until) continue;
     if (accountFilter && record.account !== accountFilter) continue;
@@ -334,6 +402,11 @@ function aggregateRecords(records, options = {}) {
       const row = byAccount.get(record.account) || { account: record.account, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
       for (const key of Object.keys(values)) row[key] += values[key];
       byAccount.set(record.account, row);
+    } else {
+      // 归属不明也要如实计数：饼图只有「已归属」时，把未归属部分藏起来会
+      // 让单个账号看起来占满了全部用量。
+      unattributed.total += values.total;
+      unattributed.calls += values.calls;
     }
   }
   const accountOptions = Array.isArray(options.accountOptions) ? options.accountOptions : [];
@@ -351,6 +424,7 @@ function aggregateRecords(records, options = {}) {
     daily: Array.from(byDay.values()).sort((a, b) => a.day.localeCompare(b.day)),
     models: Array.from(byModel.values()).sort((a, b) => b.total - a.total),
     accounts: Array.from(byAccount.values()).sort((a, b) => b.total - a.total),
+    unattributed,
   };
 }
 
@@ -385,6 +459,7 @@ function aggregateCachedBuckets(buckets, options = {}) {
   const byModel = new Map();
   const byAccount = new Map();
   const dailyBreakdown = [];
+  const unattributed = { total: 0, calls: 0 };
   for (const bucket of buckets || []) {
     if (!bucket || !bucket.day) continue;
     if (bucket.day < firstDay || bucket.day > lastDay) continue;
@@ -413,6 +488,9 @@ function aggregateCachedBuckets(buckets, options = {}) {
       const accountRow = byAccount.get(bucket.account) || { account: bucket.account, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
       for (const key of Object.keys(values)) accountRow[key] += values[key];
       byAccount.set(bucket.account, accountRow);
+    } else {
+      unattributed.total += values.total;
+      unattributed.calls += values.calls;
     }
   }
   const accountOptions = Array.isArray(options.accountOptions) ? options.accountOptions : [];
@@ -428,6 +506,7 @@ function aggregateCachedBuckets(buckets, options = {}) {
     dailyBreakdown: dailyBreakdown.sort((a, b) => a.day.localeCompare(b.day) || a.account.localeCompare(b.account) || a.model.localeCompare(b.model)),
     models: Array.from(byModel.values()).sort((a, b) => b.total - a.total),
     accounts: Array.from(byAccount.values()).sort((a, b) => b.total - a.total),
+    unattributed,
   };
 }
 
@@ -487,6 +566,135 @@ function scanTokenStatsCached(root, options = {}) {
     cacheReady, cacheGeneratedAt: hadValidCache ? cache.generatedAt : now };
 }
 
+// 额度反推要的是任意 24 小时窗口的 token 消耗，不是自然日：单独按时间窗扫一遍
+// 原始记录（带缓存的按日聚合切不出小时粒度）。子智能体的 jsonl 也要算进来，
+// 它们记在父会话目录的 subagents/ 下，归属跟随父会话。
+function walkJsonlWindow(root, maxFiles = 5000) {
+  const out = [];
+  function walk(dir) {
+    if (out.length >= maxFiles) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const entry of entries) {
+      if (out.length >= maxFiles) return;
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(full);
+    }
+  }
+  const projects = path.join(root, 'projects');
+  walk(fs.existsSync(projects) ? projects : root);
+  return out;
+}
+
+function subagentParentSessionOf(file) {
+  const parts = String(file || '').split(/[\\/]/);
+  const index = parts.lastIndexOf('subagents');
+  return index > 0 ? parts[index - 1] : '';
+}
+
+// 额度反推按 24 小时窗口轮询扫描，daemon 循环里会反复读取同一批未变化的
+// JSONL。按 mtime + size 缓存每个文件已解析的记录，未变化直接复用；文件
+// 变更、删除时自动失效，避免每次窗口查询都把全部 JSONL 重读一遍。
+const TOKEN_WINDOW_CACHE_LIMIT = 1024;
+const tokenWindowFileCache = new Map();
+
+function tokenWindowCacheGet(key, stat) {
+  const cached = tokenWindowFileCache.get(key);
+  if (!cached) return null;
+  if (Number(cached.mtimeMs) !== Number(stat.mtimeMs) || Number(cached.size) !== Number(stat.size)) {
+    tokenWindowFileCache.delete(key);
+    return null;
+  }
+  tokenWindowFileCache.delete(key);
+  tokenWindowFileCache.set(key, cached);
+  return cached;
+}
+
+function tokenWindowCacheSet(key, stat, parsed) {
+  tokenWindowFileCache.delete(key);
+  tokenWindowFileCache.set(key, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    entries: parsed.records,
+    parsedLines: parsed.parsedLines || 0,
+    parseErrors: parsed.parseErrors || 0,
+    parseErrorFiles: parsed.parseErrorFiles || [],
+  });
+  while (tokenWindowFileCache.size > TOKEN_WINDOW_CACHE_LIMIT) {
+    const oldest = tokenWindowFileCache.keys().next().value;
+    if (oldest === undefined) break;
+    tokenWindowFileCache.delete(oldest);
+  }
+}
+
+function scanTokenWindow(root, options = {}) {
+  const from = Number(options.from);
+  const to = Number(options.to);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return { models: [], total: 0 };
+  const now = Number(options.now) || Date.now();
+  const files = Array.isArray(options.files) ? options.files : walkJsonlWindow(root, options.maxFiles || 5000);
+  const cacheable = typeof options.readRecords !== 'function';
+  const records = [];
+  for (const file of files) {
+    let stat;
+    try { stat = fs.statSync(file); } catch (_) {
+      tokenWindowFileCache.delete(root + '\u0000' + file);
+      continue;
+    }
+    const cacheKey = root + '\u0000' + file;
+    if (cacheable) {
+      const cached = tokenWindowCacheGet(cacheKey, stat);
+      if (cached) {
+        for (const entry of cached.entries) records.push(entry);
+        continue;
+      }
+    }
+    const parsed = parseRecords(root, {
+      ...options,
+      now,
+      lowerBound: 0,
+      upperBound: Number.MAX_SAFE_INTEGER,
+      files: [file],
+      subagentParentSession: subagentParentSessionOf,
+    });
+    if (cacheable) tokenWindowCacheSet(cacheKey, stat, parsed);
+    for (const entry of parsed.records) records.push(entry);
+  }
+  const deduped = distinctRecords(records, options).filter(
+    (record) => record.timestamp >= from && record.timestamp < to);
+  const accountFilter = String(options.account || '').trim();
+  const byModel = new Map();
+  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+  for (const record of deduped) {
+    if (accountFilter && record.account !== accountFilter) continue;
+    const total = tokenTotal(record.input, record.output, record.cacheWrite);
+    if (!(total > 0)) continue;
+    totals.input += Number(record.input) || 0;
+    totals.output += Number(record.output) || 0;
+    totals.cacheRead += Number(record.cacheRead) || 0;
+    totals.cacheWrite += Number(record.cacheWrite) || 0;
+    totals.total += total;
+    totals.calls += 1;
+    const model = String(record.model || '');
+    if (!model) continue;
+    const row = byModel.get(model) || { model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+    row.input += Number(record.input) || 0;
+    row.output += Number(record.output) || 0;
+    row.cacheRead += Number(record.cacheRead) || 0;
+    row.cacheWrite += Number(record.cacheWrite) || 0;
+    row.total += total;
+    row.calls += 1;
+    byModel.set(model, row);
+  }
+  return {
+    models: Array.from(byModel.values()).sort((a, b) => b.total - a.total),
+    total: totals.total,
+    totals,
+  };
+}
+
 function scanTokenStats(root, options = {}) {
   const now = Number(options.now) || Date.now();
   const bounds = dateBounds(now, options);
@@ -496,4 +704,456 @@ function scanTokenStats(root, options = {}) {
   return { ...stats, files: parsed.files, parsedLines: parsed.parsedLines, parseErrors: parsed.parseErrors };
 }
 
-module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, findUsage, walkJsonl, dateBounds, MAX_CACHE_DAYS };
+// ===== 子智能体用量 =====
+// 宿主把每个子智能体的完整对话写在
+// <dataRoot>/projects/<project>/<sessionId>/subagents/agent-*.jsonl。
+// 主消息的 usage 只汇总主对话：Token 与输出 Token 不含子智能体，积分却已经由宿主
+// 并入主消息的 usage.credit。所以面板只补 Token，不补积分，避免重复计费。
+const SUBAGENT_CACHE_LIMIT = 256;
+const subagentFileCache = new Map();
+
+function subagentParentRequestId(record) {
+  const baggage = record && record._meta && record._meta.baggage;
+  if (typeof baggage !== 'string') return '';
+  const match = /(?:^|[;,])codebuddy\.conversation_request_id=([A-Za-z0-9_-]+)/.exec(baggage);
+  return match ? match[1] : '';
+}
+
+function emptySubagentUsage() {
+  return { runs: [], total: { runs: 0, calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, cacheRead: 0, credit: 0, decodeMs: 0 } };
+}
+
+// 单个子智能体运行：与主对话请求级口径一致——Token = 各次调用的输入之和 + 输出之和
+// （一次 API 调用算一次），速度分母取各次调用的真实解码时长（duration_ms - ttft_ms）。
+function readSubagentRun(file) {
+  let stat;
+  try { stat = fs.statSync(file); } catch (_) { return null; }
+  const cached = subagentFileCache.get(file);
+  if (cached && Number(cached.mtimeMs) === Number(stat.mtimeMs) && Number(cached.size) === Number(stat.size)) {
+    return cached.result;
+  }
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return null; }
+  const run = {
+    id: path.basename(file, '.jsonl'),
+    modelId: '',
+    modelName: '',
+    parentRequestId: '',
+    inputTokens: 0,
+    outputTokens: 0,
+    tokens: 0,
+    cacheRead: 0,
+    credit: 0,
+    calls: 0,
+    steps: 0,
+    decodeMs: 0,
+    startedAt: 0,
+    finishedAt: 0,
+  };
+  let lastAt = 0;
+  const seenSteps = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let record;
+    try { record = JSON.parse(line); } catch (_) { continue; }
+    if (!record || typeof record !== 'object' || record.isSnapshotUpdate) continue;
+    const provider = record.providerData || (record.message && record.message.providerData) || {};
+    const usage = findUsage(record.message && record.message.usage) ||
+      findUsage(record.providerData && record.providerData.usage);
+    if (!usage) continue;
+    const stepKey = String(provider.messageId || (provider.stepSeq != null && Number(provider.stepSeq) > 0 ? 'seq:' + provider.stepSeq : ''));
+    if (stepKey) {
+      // 同一次运行里可能跨越多个请求，stepSeq 在每个请求内都从 1 开始，
+      // 去重键必须带上请求 id，否则后一个请求的第一步会被当成重复丢弃。
+      const requestId = String(provider.conversationRequestId || provider.requestId ||
+        record.conversationRequestId || record.requestId || subagentParentRequestId(record) || '');
+      const dedupeKey = requestId + '\u0000' + stepKey;
+      if (seenSteps.has(dedupeKey)) continue;
+      seenSteps.add(dedupeKey);
+    }
+    const input = numberField(usage, TOKEN_FIELDS.input);
+    const output = numberField(usage, TOKEN_FIELDS.output);
+    const cacheRead = cacheReadField(usage);
+    if (!(input || output || cacheRead)) continue;
+    const timestamp = timestampValue(record.timestamp, 0);
+    if (!lastAt || timestamp >= lastAt) lastAt = timestamp;
+    run.inputTokens += input;
+    run.outputTokens += output;
+    run.cacheRead += cacheRead;
+    run.steps++;
+    run.calls++;
+    const calls = provider.rawUsage && Array.isArray(provider.rawUsage.model_calls)
+      ? provider.rawUsage.model_calls : [];
+    for (const call of calls) {
+      if (!call || typeof call !== 'object') continue;
+      if (call.result && call.result !== 'success') continue;
+      const duration = Number(call.duration_ms);
+      const ttft = Number(call.time_to_first_token_ms);
+      const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+      const safeTtft = Number.isFinite(ttft) && ttft > 0 ? ttft : 0;
+      run.decodeMs += Math.max(0, safeDuration - safeTtft);
+    }
+    if (!run.modelId) run.modelId = String(provider.requestModelId || provider.model || '');
+    if (!run.modelName) run.modelName = String(provider.requestModelName || provider.modelName || '');
+    if (!run.parentRequestId) run.parentRequestId = subagentParentRequestId(record);
+    const credit = Number(provider.rawUsage && provider.rawUsage.credit);
+    if (Number.isFinite(credit) && credit > 0) run.credit += credit;
+    if (timestamp > 0) {
+      if (!run.startedAt || timestamp < run.startedAt) run.startedAt = timestamp;
+      if (timestamp > run.finishedAt) run.finishedAt = timestamp;
+    }
+  }
+  run.tokens = run.inputTokens + run.outputTokens;
+  run.credit = Math.round(run.credit * 100) / 100;
+  run.decodeMs = Math.round(run.decodeMs);
+  if (subagentFileCache.size >= SUBAGENT_CACHE_LIMIT) {
+    const oldest = subagentFileCache.keys().next().value;
+    if (oldest) subagentFileCache.delete(oldest);
+  }
+  subagentFileCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, result: run });
+  return run;
+}
+
+// 单次同步扫描的项目目录与运行文件上限：daemon 在请求线程里同步调用，
+// 不能让异常庞大的 projects 树长时间阻塞事件循环。
+const SUBAGENT_MAX_PROJECT_SCANS = 64;
+const SUBAGENT_MAX_RUN_FILES = 256;
+
+function preferSubagentCopy(candidate, current) {
+  const left = candidate.run;
+  const right = current.run;
+  if ((left.finishedAt || 0) !== (right.finishedAt || 0)) {
+    return (left.finishedAt || 0) > (right.finishedAt || 0);
+  }
+  if ((left.tokens || 0) !== (right.tokens || 0)) return (left.tokens || 0) > (right.tokens || 0);
+  if ((left.steps || 0) !== (right.steps || 0)) return (left.steps || 0) > (right.steps || 0);
+  return Number(candidate.mtimeMs || 0) > Number(current.mtimeMs || 0);
+}
+
+function readSessionSubagentUsage(root, sessionId) {
+  const id = String(sessionId || '').trim();
+  if (!root || !id || !/^[A-Za-z0-9_-]{1,120}$/.test(id)) return emptySubagentUsage();
+  let projects = [];
+  try { projects = fs.readdirSync(path.join(root, 'projects'), { withFileTypes: true }); } catch (_) {
+    return emptySubagentUsage();
+  }
+  // 同一 run.id 可能被复制到多个项目目录；保留最新、最完整的那份，
+  // 不能因为先遍历到旧副本就把后来追加过的数据丢掉。
+  const seen = new Map();
+  let scannedFiles = 0;
+  for (let projectIndex = 0; projectIndex < projects.length && projectIndex < SUBAGENT_MAX_PROJECT_SCANS; projectIndex++) {
+    const project = projects[projectIndex];
+    if (!project.isDirectory()) continue;
+    const dir = path.join(root, 'projects', project.name, id, 'subagents');
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { continue; }
+    for (const name of names) {
+      if (scannedFiles >= SUBAGENT_MAX_RUN_FILES) break;
+      if (!name.endsWith('.jsonl') || name.startsWith('.')) continue;
+      scannedFiles++;
+      const file = path.join(dir, name);
+      const run = readSubagentRun(file);
+      if (!run || !run.tokens) continue;
+      const cached = subagentFileCache.get(file);
+      const candidate = { run, mtimeMs: cached ? Number(cached.mtimeMs) || 0 : 0 };
+      const existing = seen.get(run.id);
+      if (!existing || preferSubagentCopy(candidate, existing)) seen.set(run.id, candidate);
+    }
+    if (scannedFiles >= SUBAGENT_MAX_RUN_FILES) break;
+  }
+  const runs = Array.from(seen.values(), (item) => item.run);
+  runs.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const total = { runs: runs.length, calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, cacheRead: 0, credit: 0, decodeMs: 0 };
+  for (const run of runs) {
+    total.calls += Number(run.calls) || 0;
+    total.inputTokens += run.inputTokens;
+    total.outputTokens += run.outputTokens;
+    total.tokens += run.tokens;
+    total.cacheRead += run.cacheRead;
+    total.credit += run.credit;
+    total.decodeMs += Number(run.decodeMs) || 0;
+  }
+  total.credit = Math.round(total.credit * 100) / 100;
+  return { runs, total };
+}
+
+module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, scanTokenWindow, findUsage, walkJsonl, dateBounds, MAX_CACHE_DAYS, readSessionSubagentUsage, readSessionRequestUsage };
+
+// ===== 会话请求级步骤汇总（消息卡 / 小窗用） =====
+// 宿主渲染层的 message.usage 只给了「最后一次输入 + 全部输出累加 + 积分」，
+// 既没有每一步的输入总量，也没有实际调用次数与每步解码耗时。真正的逐次
+// API 用量与 model_calls 计时在会话 JSONL 的 providerData 里。这里按请求
+// （conversationRequestId）把每一步聚成：
+//   calls（API 调用次数）、inputTokens（各步 prompt 之和）、outputTokens（各步 completion 之和）、
+//   decodeMs（各步 duration_ms - time_to_first_token_ms 之和，即真实解码时长）。
+// 与主流计费/用量口径一致：一次 API 调用算一次，Token = 各次输入 + 输出之和。
+const SESSION_REQUEST_USAGE_CACHE_LIMIT = 12;
+const sessionRequestUsageCache = new Map();
+
+function emptySessionRequestUsage() {
+  return {
+    found: false,
+    requests: [],
+    total: { calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, cacheRead: 0, cacheWrite: 0, credit: 0, thinkingTokens: 0, decodeMs: 0, durationMs: 0, ttftMs: 0 },
+  };
+}
+
+function findSessionTranscriptFile(root, sessionId) {
+  if (!root || !sessionId || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) return '';
+  const projects = path.join(root, 'projects');
+  const candidates = [];
+  const direct = path.join(projects, sessionId + '.jsonl');
+  try { if (fs.statSync(direct).isFile()) candidates.push(direct); } catch (_) {}
+  let entries = [];
+  try { entries = fs.readdirSync(projects, { withFileTypes: true }); } catch (_) { return candidates[0] || ''; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === 'subagents' || entry.name.startsWith('.')) continue;
+    const file = path.join(projects, entry.name, sessionId + '.jsonl');
+    try { if (fs.statSync(file).isFile()) candidates.push(file); } catch (_) {}
+  }
+  if (!candidates.length) return '';
+  if (candidates.length === 1) return candidates[0];
+  let best = candidates[0];
+  let bestMtime = -1;
+  for (const file of candidates) {
+    try {
+      const stat = fs.statSync(file);
+      if (stat.mtimeMs > bestMtime) { bestMtime = stat.mtimeMs; best = file; }
+    } catch (_) {}
+  }
+  return best;
+}
+
+function sessionUsageNumberField(value, fields) {
+  for (const field of fields) {
+    const number = Number(value && value[field]);
+    if (Number.isFinite(number) && number >= 0) return number;
+  }
+  return 0;
+}
+
+function sessionRequestCacheRead(usage, rawUsage) {
+  const direct = cacheReadField(usage);
+  if (direct) return direct;
+  if (rawUsage && typeof rawUsage === 'object') {
+    const raw = sessionUsageNumberField(rawUsage, ['prompt_cache_hit_tokens', 'cache_read_input_tokens', 'cached_tokens', 'promptCacheHitTokens']);
+    if (raw) return raw;
+    const details = rawUsage.prompt_tokens_details;
+    if (details && typeof details === 'object') {
+      const cached = sessionUsageNumberField(details, ['cached_tokens']);
+      if (cached) return cached;
+    }
+  }
+  return 0;
+}
+
+function sessionRequestCacheWrite(usage, rawUsage) {
+  const direct = cacheWriteField(usage);
+  if (direct) return direct;
+  if (rawUsage && typeof rawUsage === 'object') {
+    return sessionUsageNumberField(rawUsage, ['prompt_cache_write_tokens', 'cache_creation_input_tokens', 'cacheWriteInputTokens']);
+  }
+  return 0;
+}
+
+// 单条 JSONL 记录 → 一步调用的用量摘要；不是步骤用量行时返回 null。
+function sessionRequestUsageFromRecord(record) {
+  if (!record || typeof record !== 'object' || record.isSnapshotUpdate) return null;
+  const provider = record.providerData && typeof record.providerData === 'object' ? record.providerData : null;
+  const message = record.message && typeof record.message === 'object' ? record.message : null;
+  const messageProvider = message && message.providerData && typeof message.providerData === 'object' ? message.providerData : null;
+  const usage = (provider && provider.usage) || (messageProvider && messageProvider.usage) ||
+    (message && message.usage) || (record.usage && typeof record.usage === 'object' ? record.usage : null);
+  if (!usage) return null;
+  const rawUsage = (provider && provider.rawUsage) || (messageProvider && messageProvider.rawUsage) ||
+    (message && message.providerData && message.providerData.rawUsage) ||
+    (record.rawUsage && typeof record.rawUsage === 'object' ? record.rawUsage : null);
+  const input = sessionUsageNumberField(usage, TOKEN_FIELDS.input);
+  const output = sessionUsageNumberField(usage, TOKEN_FIELDS.output);
+  const cacheRead = sessionRequestCacheRead(usage, rawUsage);
+  const cacheWrite = sessionRequestCacheWrite(usage, rawUsage);
+  if (!(input || output || cacheRead || cacheWrite)) return null;
+  const requestId = String((provider && (provider.conversationRequestId || provider.requestId)) ||
+    (messageProvider && (messageProvider.conversationRequestId || messageProvider.requestId)) ||
+    (message && message.extra && message.extra.conversationRequestId) ||
+    record.conversationRequestId || record.requestId || record.rootRequestId || '').trim();
+  if (!requestId) return null;
+  const stepKey = String((provider && (provider.messageId || (provider.stepSeq != null ? 'seq:' + provider.stepSeq : ''))) ||
+    (messageProvider && (messageProvider.messageId || (messageProvider.stepSeq != null ? 'seq:' + messageProvider.stepSeq : ''))) ||
+    record.id || '').trim();
+  if (!stepKey) return null;
+  const modelId = String((provider && (provider.requestModelId || provider.model)) ||
+    (messageProvider && (messageProvider.requestModelId || messageProvider.model)) ||
+    record.model || '').trim();
+  const modelName = String((provider && (provider.requestModelName || provider.modelName)) ||
+    (messageProvider && (messageProvider.requestModelName || messageProvider.modelName)) ||
+    modelId).trim();
+  const creditValue = usage.credit !== undefined && usage.credit !== null ? Number(usage.credit)
+    : Number(rawUsage && rawUsage.credit);
+  const credit = Number.isFinite(creditValue) && creditValue > 0 ? creditValue : 0;
+  // 思考 Token：单步里与 completion 并列汇报，各产品字段名不同，逐个别名探测。
+  const thinkingValue =
+    Number(rawUsage && rawUsage.completion_thinking_tokens) ||
+    Number(usage && usage.completion_thinking_tokens) ||
+    Number(usage && Array.isArray(usage.outputTokensDetails) &&
+      usage.outputTokensDetails[0] && usage.outputTokensDetails[0].reasoning_tokens) ||
+    Number(rawUsage && rawUsage.completion_tokens_details && rawUsage.completion_tokens_details.reasoning_tokens) ||
+    0;
+  const thinkingTokens = Number.isFinite(thinkingValue) && thinkingValue > 0 ? thinkingValue : 0;
+  let decodeMs = 0, durationMs = 0, ttftMs = 0;
+  const calls = rawUsage && Array.isArray(rawUsage.model_calls) ? rawUsage.model_calls : [];
+  for (const call of calls) {
+    if (!call || typeof call !== 'object') continue;
+    if (call.result && call.result !== 'success') continue;
+    const duration = Number(call.duration_ms);
+    const ttft = Number(call.time_to_first_token_ms);
+    const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+    const safeTtft = Number.isFinite(ttft) && ttft > 0 ? ttft : 0;
+    durationMs += safeDuration;
+    ttftMs += Math.min(safeTtft, safeDuration);
+    decodeMs += Math.max(0, safeDuration - safeTtft);
+  }
+  const timestamp = timestampValue(record.timestamp || record.created_at || record.createdAt || record.startedAt, 0);
+  return {
+    requestId, stepKey, input, output, cacheRead, cacheWrite, credit, thinkingTokens,
+    decodeMs, durationMs, ttftMs, modelId, modelName, timestamp,
+  };
+}
+
+function sessionRequestUsageApplyLine(entry, line) {
+  if (!line || !line.trim() || line.indexOf('usage') < 0) return;
+  let record;
+  try { record = JSON.parse(line); } catch (_) { return; }
+  const step = sessionRequestUsageFromRecord(record);
+  if (!step) return;
+  // 步骤键必须带请求维度：不同请求的 stepSeq 都从 1 开始，只用 stepKey 会把
+  // 后续请求的第一步误判成重复而丢弃。
+  const dedupeKey = step.requestId + '\u0000' + step.stepKey;
+  if (entry.steps[dedupeKey]) return;
+  entry.steps[dedupeKey] = true;
+  let item = entry.requests[step.requestId];
+  if (!item) {
+    item = entry.requests[step.requestId] = {
+      requestId: step.requestId, calls: 0, inputTokens: 0, outputTokens: 0,
+      cacheRead: 0, cacheWrite: 0, credit: 0, thinkingTokens: 0, decodeMs: 0, durationMs: 0, ttftMs: 0,
+      modelId: '', modelName: '', firstAt: 0, lastAt: 0,
+    };
+  }
+  item.calls += 1;
+  item.inputTokens += step.input;
+  item.outputTokens += step.output;
+  item.cacheRead += step.cacheRead;
+  item.cacheWrite += step.cacheWrite;
+  item.credit += step.credit;
+  item.thinkingTokens += step.thinkingTokens;
+  item.decodeMs += step.decodeMs;
+  item.durationMs += step.durationMs;
+  item.ttftMs += step.ttftMs;
+  if (step.modelId) item.modelId = step.modelId;
+  if (step.modelName) item.modelName = step.modelName;
+  if (step.timestamp > 0) {
+    if (!item.firstAt || step.timestamp < item.firstAt) item.firstAt = step.timestamp;
+    if (step.timestamp > item.lastAt) item.lastAt = step.timestamp;
+  }
+}
+
+const SESSION_REQUEST_READ_CHUNK = 1024 * 1024;
+const SESSION_REQUEST_HEAD_LENGTH = 64;
+
+function sessionRequestFileHead(fd, size) {
+  const length = Math.min(SESSION_REQUEST_HEAD_LENGTH, Math.max(0, Number(size) || 0));
+  if (length <= 0) return '';
+  const buffer = Buffer.alloc(length);
+  const count = fs.readSync(fd, buffer, 0, length, 0);
+  return buffer.subarray(0, count).toString('hex');
+}
+
+function sessionRequestUsageConsumeChunk(entry, chunk) {
+  if (!chunk || !chunk.length) return;
+  const combined = entry.pending && entry.pending.length
+    ? Buffer.concat([entry.pending, chunk]) : chunk;
+  let start = 0;
+  let newline = combined.indexOf(10);
+  while (newline >= 0) {
+    if (newline > start) sessionRequestUsageApplyLine(entry, combined.toString('utf8', start, newline));
+    start = newline + 1;
+    newline = combined.indexOf(10, start);
+  }
+  // 保留的半行拷贝成独立 Buffer：subarray 会一直引用整块读取缓冲，
+  // 大文件增量读取时旧的峰值内存无法释放。
+  entry.pending = start < combined.length ? Buffer.from(combined.subarray(start)) : null;
+}
+
+function readSessionRequestUsage(root, sessionId) {
+  const file = findSessionTranscriptFile(root, sessionId);
+  if (!file) return emptySessionRequestUsage();
+  let stat;
+  try { stat = fs.statSync(file); } catch (_) { return emptySessionRequestUsage(); }
+  let entry = sessionRequestUsageCache.get(file);
+  let fd = null;
+  try {
+    if (stat.size > 0) fd = fs.openSync(file, 'r');
+    const head = fd === null ? '' : sessionRequestFileHead(fd, stat.size);
+    const identity = String(stat.dev) + ':' + String(stat.ino);
+    const changed = !entry ||
+      entry.identity !== identity ||
+      stat.size < entry.offset ||
+      stat.mtimeMs < entry.mtimeMs ||
+      // 头部签名必须是旧签名的前缀：追加会让签名变长，只有重写/替换才会改写前缀。
+      (!!entry.head && head.indexOf(entry.head) !== 0) ||
+      (stat.size === entry.offset && stat.mtimeMs !== entry.mtimeMs);
+    if (changed) {
+      entry = {
+        path: file, offset: 0, mtimeMs: stat.mtimeMs, identity, head,
+        pending: null, steps: Object.create(null), requests: Object.create(null),
+      };
+    }
+    // 命中未变化的缓存也要刷新 Map 顺序，按最近访问淘汰。
+    sessionRequestUsageCache.delete(file);
+    sessionRequestUsageCache.set(file, entry);
+    if (fd !== null && stat.size > entry.offset) {
+      let position = entry.offset;
+      let remaining = stat.size - entry.offset;
+      const buffer = Buffer.allocUnsafe(Math.min(SESSION_REQUEST_READ_CHUNK, remaining));
+      while (remaining > 0) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, remaining), position);
+        if (!count) break;
+        position += count;
+        remaining -= count;
+        // 每块独立解析完整行，读取缓冲复用，不再一次性分配整段增量。
+        sessionRequestUsageConsumeChunk(entry, buffer.subarray(0, count));
+      }
+      entry.offset = position;
+      entry.mtimeMs = stat.mtimeMs;
+    }
+  } catch (_) {
+    // 读失败保持已聚合结果，下一拍重试。
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+  }
+  // 首次读取就失败（entry 尚未建立）时不能继续解引用，返回空摘要。
+  if (!entry) return emptySessionRequestUsage();
+  while (sessionRequestUsageCache.size > SESSION_REQUEST_USAGE_CACHE_LIMIT) {
+    const oldest = sessionRequestUsageCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionRequestUsageCache.delete(oldest);
+  }
+  const requests = Object.values(entry.requests).sort((a, b) => (a.firstAt || 0) - (b.firstAt || 0));
+  const total = { calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, cacheRead: 0, cacheWrite: 0, credit: 0, thinkingTokens: 0, decodeMs: 0, durationMs: 0, ttftMs: 0 };
+  for (const item of requests) {
+    total.calls += item.calls;
+    total.inputTokens += item.inputTokens;
+    total.outputTokens += item.outputTokens;
+    total.cacheRead += item.cacheRead;
+    total.cacheWrite += item.cacheWrite;
+    total.credit += item.credit;
+    total.thinkingTokens += item.thinkingTokens || 0;
+    total.decodeMs += item.decodeMs;
+    total.durationMs += item.durationMs;
+    total.ttftMs += item.ttftMs;
+  }
+  total.tokens = total.inputTokens + total.outputTokens;
+  total.credit = Math.round(total.credit * 100) / 100;
+  for (const item of requests) item.credit = Math.round(item.credit * 100) / 100;
+  return { found: true, requests, total };
+}

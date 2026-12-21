@@ -10,6 +10,11 @@ const BINDING = '__wbsLocalApiRequest';
 // 「本地 API 请求无效」。超大导入仍推荐 upload-start 分片路径（单条 CDP 报文
 // 还受传输层上限约束）。
 const MAX_BYTES = 256 * 1024 * 1024;
+// 普通请求的在途上限：本地接口正常在毫秒级返回，120 秒只用于兜住卡死的调用。
+const REQUEST_TIMEOUT_MS = 120000;
+// 会话导入的最终回包要等 daemon 完成解密、解压、落盘与写库；1GB 归档在这种
+// 等待里远超普通请求口径，必须单独放宽，否则桥接层会先于服务端掐断自己。
+const UPLOAD_WAIT_MS = 300000;
 // 需要以流式（Blob 分片）上传的路由：这些路径的请求体可能有几十 MB，
 // 一次性塞进 JSON 载荷会撞上 CDP 报文体积上限，也会把渲染进程内存顶爆。
 const CHUNKED_UPLOAD_PATHS = ['/api/sessions/import', '/api/theme-video/upload'];
@@ -21,7 +26,7 @@ function createRendererApiBridge({ token, port, send }) {
   // 普通请求的在途句柄：页面取消（AbortSignal）时 daemon 侧必须一起中止，
   // 否则切页/取消导入后服务端还在读大文件。
   const inflight = new Map();
-  function openRequest(path, method, contentType, size) {
+  function openRequest(path, method, contentType, size, timeoutMs) {
     let req;
     const result = new Promise((resolve, reject) => {
       req = http.request({hostname:'127.0.0.1',port:port(),path,method,
@@ -36,7 +41,7 @@ function createRendererApiBridge({ token, port, send }) {
         res.on('end',()=>resolve({status:res.statusCode,body:Buffer.concat(chunks).toString('base64'),
           contentType:String(res.headers['content-type'] || ''),count:Number(res.headers['x-workdaddy-count'] || 0)}));
       });
-      req.setTimeout(120000,()=>req.destroy(new Error('本地 API 请求超时')));
+      req.setTimeout(timeoutMs || REQUEST_TIMEOUT_MS,()=>req.destroy(new Error('本地 API 请求超时')));
       req.on('error',reject);
     });
     result.catch(()=>{});
@@ -77,6 +82,9 @@ function createRendererApiBridge({ token, port, send }) {
         if(request.kind==='upload-cancel') {closeUpload(request.uploadId);await reply({status:204});return;}
         if(request.kind==='upload-end') {
           if(upload.offset!==upload.total)throw new Error('上传长度不匹配');
+          // 分片已经发完，不再有数据活动；空闲计时必须停掉，否则服务端还在
+          // 解压落盘时会被当成死连接销毁，大归档直接导入失败。
+          clearTimeout(upload.timer);
           upload.req.end();
           const result=await upload.result;
           await reply(result);closeUpload(request.uploadId);return;
@@ -110,7 +118,7 @@ function createRendererApiBridge({ token, port, send }) {
       if(!isChunkedUploadPath(path) || method!=='POST' || contentType!=='application/octet-stream' ||
          typeof request.uploadId!=='string' || !/^[\w:-]{1,100}$/.test(request.uploadId) || uploads.has(request.uploadId) ||
          !Number.isSafeInteger(request.totalBytes) || request.totalBytes<=0) {await reply({error:'上传请求无效'});return;}
-      const opened=openRequest(path,method,contentType,request.totalBytes);
+      const opened=openRequest(path,method,contentType,request.totalBytes,UPLOAD_WAIT_MS);
       const upload={...opened,total:request.totalBytes,offset:0,writing:false,context:params.executionContextId};
       upload.timer=setTimeout(()=>closeUpload(request.uploadId),120000);upload.timer.unref();
       active++;uploads.set(request.uploadId,upload);
@@ -131,6 +139,9 @@ function createRendererApiBridge({ token, port, send }) {
 function installRendererBridge(binding) {
   if (window.__wbsApiBridgeDispose) window.__wbsApiBridgeDispose();
   var pending = new Map(), serial = 0, prefix = crypto.randomUUID();
+  // 本函数会被 toString 后注入渲染进程，等待上限必须写在函数体内。
+  // 会话导入的收尾回包要等服务端解压落盘，按普通请求的 125 秒会误判超时。
+  var UPLOAD_WAIT_MS = 300000;
   window.__wbsApiBridgeDispose = function () {
     pending.forEach(function (entry) { clearTimeout(entry.timer); entry.reject(new Error('面板已重新加载')); });
     pending.clear();
@@ -146,10 +157,10 @@ function installRendererBridge(binding) {
       json:function () { return blob.text().then(JSON.parse); }, blob:function () { return Promise.resolve(blob); },
       headers:{get:function (key) { return key.toLowerCase() === 'x-workdaddy-count' ? String(reply.count || 0) : null; }}});
   };
-  function transmit(request, token, signal) {
+  function transmit(request, token, signal, waitMs) {
     return new Promise(function (resolve,reject) {
       var id=prefix+':'+(++serial);
-      var timer=setTimeout(function(){pending.delete(id);reject(new Error('本地 API 请求超时'));},125000);
+      var timer=setTimeout(function(){pending.delete(id);reject(new Error('本地 API 请求超时'));},waitMs || 125000);
       pending.set(id,{resolve:resolve,reject:reject,timer:timer});
       if (signal) {
         var abort=function () {
@@ -189,7 +200,7 @@ function installRendererBridge(binding) {
           for(var i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode.apply(null,bytes.subarray(i,i+16384)));
           await transmit({kind:'upload-chunk',uploadId:uploadId,offset:offset,body:btoa(parts.join(''))},token,signal);
         }
-        return await transmit({kind:'upload-end',uploadId:uploadId},token,signal);
+        return await transmit({kind:'upload-end',uploadId:uploadId},token,signal,UPLOAD_WAIT_MS);
       } catch(error) {transmit({kind:'upload-cancel',uploadId:uploadId},token).catch(function(){});throw error;}
     }
     return transmit(Object.assign({},request,{body:body}),token,signal);

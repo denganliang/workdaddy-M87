@@ -22,8 +22,19 @@ function responseData(payload) {
   return payload;
 }
 
+// 401/403 是认证网关拒绝（常见响应体是 HTML 登录页），属于身份失效而不是数据坏；
+// 必须先按状态码归类，否则会被后端报成「接口返回了无法解析的数据」，账号也不会
+// 被标成需要重新登录（issue #89）。
+function authRejectedError(response) {
+  const error = new Error('登录身份过期');
+  error.expired = true;
+  error.status = response && response.status;
+  return error;
+}
+
 async function readJsonResponse(response, label) {
   const text = await response.text();
+  if (response.status === 401 || response.status === 403) throw authRejectedError(response);
   let payload;
   try {
     payload = JSON.parse(text);
@@ -316,6 +327,8 @@ async function fetchGrowthTodayActive(accessToken, options = {}) {
       signal: controller.signal,
     });
     const text = await response.text();
+    // 同 readJsonResponse：401/403 先归类为身份失效，不能落到「无法解析的数据」。
+    if (response.status === 401 || response.status === 403) throw authRejectedError(response);
     let payload;
     try {
       payload = JSON.parse(text);

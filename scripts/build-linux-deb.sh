@@ -66,8 +66,8 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
 fi
 
 NODE_ARCHIVE_NAME=node-v22.23.1-linux-$NODE_ARCH.tar.xz
-WS_ARCHIVE_NAME=ws-8.18.3.tgz
-WS_SHA256=424be604c8e7926fc29a1f067bf2dac256af3bcea62fe30395018bbaf8a9be2a
+WS_ARCHIVE_NAME=ws-8.21.3.tgz
+WS_SHA256=df3454ef205791ce50b5b9241762dcf9bfe1aa9f7f01d3057229be7dac0c2dc3
 TEMP="$(mktemp -d)"
 trap 'rm -rf -- "$TEMP"' EXIT
 COMMON="$TEMP/common"

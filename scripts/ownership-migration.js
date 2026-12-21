@@ -194,9 +194,9 @@ function createOwnershipMigration(options = {}) {
         lastError: reason || '账号长时间未确认',
       };
       finish(entry);
-      log('[shared-pool-switch] 账号未确认，停止补迁移 uid=' + shortUid(entry.uid)
+      log('[shared-pool-switch] 账号未确认 停止补迁移 uid=' + shortUid(entry.uid)
         + (unavailable ? ' kind=unavailable' : '')
-        + (reason ? '：' + reason : ''));
+        + (reason ? ' ' + reason : ''));
       return null;
     }
     entry.timer = setTimer(() => {
@@ -207,9 +207,9 @@ function createOwnershipMigration(options = {}) {
     // 重试定时器不能拖住进程退出。
     if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
     if (unavailable) {
-      log('[shared-pool-switch] CDP 未连接，暂不迁移归属 uid=' + shortUid(entry.uid)
+      log('[shared-pool-switch] CDP 未连接 暂不迁移归属 uid=' + shortUid(entry.uid)
         + ' try=' + entry.unavailableAttempts + '/' + unavailableDelays.length
-        + ' retryIn=' + delay + 'ms' + (reason ? '：' + reason : ''));
+        + ' retryIn=' + delay + 'ms' + (reason ? ' ' + reason : ''));
     }
     notify();
     return null;
@@ -222,7 +222,7 @@ function createOwnershipMigration(options = {}) {
       lastFailure = null;
       markCompleted(entry);
       finish(entry);
-      log('[shared-pool-switch] 账号已确认，会话归属迁移完成 uid=' + shortUid(entry.uid));
+      log('[shared-pool-switch] 账号已确认 会话归属迁移完成 uid=' + shortUid(entry.uid));
       return result;
     } catch (error) {
       const message = error && error.message ? error.message : String(error || '未知错误');
@@ -230,7 +230,7 @@ function createOwnershipMigration(options = {}) {
         // 会话已不存在等确定性结论：出队并留下可诊断记录，不再重试。
         lastFailure = { uid: entry.uid, startedAt: entry.startedAt, lastError: message };
         finish(entry);
-        log('[shared-pool-switch] 归属迁移确定性失败，停止重试 uid=' + shortUid(entry.uid) + '：' + message);
+        log('[shared-pool-switch] 归属迁移确定性失败 停止重试 uid=' + shortUid(entry.uid) + ' ' + message);
         return null;
       }
       log('[shared-pool-switch] 会话归属迁移失败: ' + message);
@@ -246,7 +246,7 @@ function createOwnershipMigration(options = {}) {
     if (outcome === 'confirmed') return migrateNow(entry);
     if (outcome === 'unavailable') {
       // CDP 未连接时渲染进程账号不可确认，迁移会把归属交给错误账号，只能延后重试。
-      return retryLater(entry, 'CDP 未连接，渲染进程账号不可确认', 'unavailable');
+      return retryLater(entry, 'CDP 未连接 渲染进程账号不可确认', 'unavailable');
     }
     return retryLater(entry);
   }

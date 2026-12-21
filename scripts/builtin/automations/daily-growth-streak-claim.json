@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
   "id": "daily-growth-streak-claim",
-  "revision": 2,
+  "revision": 3,
   "name": "每日领取连续登录奖励",
-  "description": "使用官方连续登录奖励接口，按账号检查 7/14/28 天档位并领取可领取奖励；每账号每天最多检查一次，已领取的档位自动跳过。",
+  "description": "使用官方连续登录奖励接口 按账号检查 7 天 14 天 28 天档位并领取可领取奖励 每账号每天最多检查一次 已领取的档位自动跳过",
   "enabled": true,
   "trigger": {
     "type": "clientLoaded",
@@ -54,7 +54,7 @@
               "then": [
                 {
                   "op": "log.write",
-                  "message": "账号 {account}：上次连续奖励检查失败未满 30 分钟，跳过本次检查。",
+                  "message": "账号 {account} 上次连续奖励检查失败未满 30 分钟 跳过本次检查",
                   "params": {
                     "account": "{{account.uid}}"
                   }
@@ -106,7 +106,7 @@
                             },
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 7 天奖励领取成功",
+                              "message": "账号 {account} 连续登录 7 天奖励领取成功",
                               "params": {
                                 "account": "{{account.uid}}"
                               }
@@ -115,7 +115,7 @@
                           "onError": [
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 7 天奖励领取失败或已领取，继续检查其它档位：{reason}",
+                              "message": "账号 {account} 连续登录 7 天奖励领取失败或已领取 继续检查其它档位 {reason}",
                               "params": {
                                 "account": "{{account.uid}}",
                                 "reason": "{{vars.error.message}}"
@@ -150,7 +150,7 @@
                             },
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 14 天奖励领取成功",
+                              "message": "账号 {account} 连续登录 14 天奖励领取成功",
                               "params": {
                                 "account": "{{account.uid}}"
                               }
@@ -159,7 +159,7 @@
                           "onError": [
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 14 天奖励领取失败或已领取，继续检查其它档位：{reason}",
+                              "message": "账号 {account} 连续登录 14 天奖励领取失败或已领取 继续检查其它档位 {reason}",
                               "params": {
                                 "account": "{{account.uid}}",
                                 "reason": "{{vars.error.message}}"
@@ -194,7 +194,7 @@
                             },
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 28 天奖励领取成功",
+                              "message": "账号 {account} 连续登录 28 天奖励领取成功",
                               "params": {
                                 "account": "{{account.uid}}"
                               }
@@ -203,7 +203,7 @@
                           "onError": [
                             {
                               "op": "log.write",
-                              "message": "账号 {account}：连续登录 28 天奖励领取失败或已领取，继续检查其它档位：{reason}",
+                              "message": "账号 {account} 连续登录 28 天奖励领取失败或已领取 继续检查其它档位 {reason}",
                               "params": {
                                 "account": "{{account.uid}}",
                                 "reason": "{{vars.error.message}}"
@@ -238,7 +238,7 @@
                     },
                     {
                       "op": "log.write",
-                      "message": "账号 {account}：连续登录奖励检查失败，30 分钟内不再重试：{reason}",
+                      "message": "账号 {account} 连续登录奖励检查失败 30 分钟内不再重试 {reason}",
                       "params": {
                         "account": "{{account.uid}}",
                         "reason": "{{vars.error.message}}"
@@ -252,7 +252,7 @@
           "else": [
             {
               "op": "log.write",
-              "message": "账号 {account}：今天已检查过连续奖励，跳过",
+              "message": "账号 {account} 今天已检查过连续奖励 跳过",
               "params": {
                 "account": "{{account.uid}}"
               }
@@ -261,5 +261,8 @@
         }
       ]
     }
+  ],
+  "upgradeFromContentHashes": [
+    "c7a179a3fdd17857939ab5d863d0973705995df822347ab53d0eecb0508d2c4a"
   ]
 }

@@ -43,7 +43,7 @@ test('守护进程：清除接口只解除对应账号与模型，并刷新面�
 
 test('渲染端：上报带请求发出时间，心跳不会把它刷成「现在」', () => {
   const source = readSource('inject.js');
-  // 报错自带的时间优先，拿不到时退到消息开始时间：切号判断要的是「请求什么时候发出」。
+  // 报错自带的时间优先，拿不到时退到消息开始时间 切号判断要的是「请求什么时候发出」。
   assert.match(source, /var startedSource = \[error\.createdAt, error\.createTime, error\.at, error\.timestamp,/,
     '归一化错误时先读错误自带的时间');
   assert.match(source, /startedAt: startedAt,/, '归一化结果要带出请求发出时间');
@@ -83,4 +83,44 @@ test('存储层：官方成功用量晚于观察时间即可否证限流记录',
   assert.match(source, /async function clearModelRateLimit\(\{ uid, modelId, clearedAt \}\)/);
   assert.match(source, /WHERE profile_id = \? AND uid = \? AND model_id = \? AND observed_at <= \?/,
     '成功回执不能解除晚于回执时间的新记录');
+});
+
+test('守护进程：上报 6004 即当场反推额度，6000 只记限流', () => {
+  const source = readSource('daemon.js');
+  const start = source.indexOf("p === '/api/model-rate-limit'");
+  const end = source.indexOf("p === '/api/model-rate-limit/clear'");
+  assert.ok(start > 0 && end > start, '上报接口与解除接口必须都存在');
+  const block = source.slice(start, end);
+  assert.match(block, /if \(reasonCode === MODEL_QUOTA_EXHAUST_REASON\) \{/,
+    '只有今日用量上限 6004 参与额度反推');
+  assert.match(block, /saveModelQuotaEstimateForLimit\(\{ uid, modelId, observedAt, resetAt \}\)/,
+    '撞限额当场落库，不依赖切过去打开额度面板');
+  assert.match(block, /反推失败不能影响限流记录/, '额度反推失败不能吞掉限流上报');
+});
+
+test('守护进程：跨账号去重只压限流记录，不挡本账号自己反推额度', () => {
+  const source = readSource('daemon.js');
+  const start = source.indexOf("p === '/api/model-rate-limit'");
+  const end = source.indexOf("p === '/api/model-rate-limit/clear'");
+  const block = source.slice(start, end);
+  // 去重结果只用来决定是否落限流记录，不能再早 return 把反推一起跳过。
+  assert.match(block, /const duplicateElsewhere = resetAt !== null && await CREDIT_USAGE_STORE\.hasModelRateLimitElsewhere/,
+    '去重结果要单独留着判断');
+  assert.match(block, /if \(!duplicateElsewhere\) \{\s*await CREDIT_USAGE_STORE\.saveModelRateLimit/,
+    '只有非重复的才落限流记录，压住面板重复提示');
+  const dedup = block.indexOf('const duplicateElsewhere');
+  const save = block.indexOf('saveModelRateLimit', dedup);
+  const recompute = block.indexOf('if (reasonCode === MODEL_QUOTA_EXHAUST_REASON)', dedup);
+  assert.ok(recompute > save, '反推分支在去重判断之后，且不受 !duplicateElsewhere 包裹');
+  assert.match(block, /即使这次被判跨账号重复，也要反推/, '注释锁定反向证据：重复也要反推');
+  assert.match(block, /duplicateElsewhere\s*\?\s*\{ ok: true, skipped: 'duplicate-across-accounts' \}/,
+    '去重仍回执 skipped，保持自愈契约，不能静默');
+});
+
+test('存储层：新的 6004 事件允许下调覆盖旧估值，同窗口仍只升不降', () => {
+  const source = readSource('credit-usage-store.js');
+  assert.match(source, /WHEN excluded\.window_end > model_quota_estimates\.window_end THEN excluded\.quota_credit/,
+    '更大的窗口（新一次限额）整体替换，允许把额度算低');
+  assert.match(source, /WHEN excluded\.window_end = model_quota_estimates\.window_end AND excluded\.quota_credit > model_quota_estimates\.quota_credit THEN excluded\.quota_credit/,
+    '同一窗口账单迟到只补涨，不被调低');
 });

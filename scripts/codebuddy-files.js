@@ -5,11 +5,23 @@ const crypto = require('node:crypto');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const identityKeys = new Set(['conversationId','sessionId','conversation_id','session_id','ownerConversationId']);
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value);
+// 旧版 per-account 历史树的逻辑前缀。新版 dataRoot 只认下面三个目录：projects
+// 与共享同步词汇一致；同名 file-history 在旧树里也有（check-point），所以新版
+// file-history 放进 store/ 前缀，避免新旧逻辑键互相覆盖；artifact-index 旧树
+// 没有对应目录，沿用共享同步词汇即可。
+const LEGACY_KEY_PREFIXES = ['workspace/sessions','tasks','file-history','codebuddy-file-tree'];
+const MODERN_STORE_DIRS = new Set(['projects','file-history','artifact-index']);
+const STORE_FILE_HISTORY_PREFIX = 'store/file-history/__session__';
 
 // CodeBuddy's extension owns per-account history trees. Expose their files in
 // the existing archive/snapshot vocabulary so panel and sync transactions stay
 // shared; never synthesize an empty WorkBuddy transcript for a native session.
-function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journalPath: configuredJournalPath, indexLockTimeoutMs, indexLockStaleMs}) {
+//
+// 1.12x 起会话正文另有新落点：<dataRoot>/projects/<cwd 编码>/<id>.jsonl（结构与
+// WorkBuddy 相同），旧的 per-account 历史树只剩早期版本留下的内容。体积、正文
+// 判定必须两边都看，否则新版会话一律算成 0 B，面板显示成空会话。
+function createCodeBuddyFiles({root, dataRoot, sync, resolveAccountUid = uid => uid, journalPath: configuredJournalPath, indexLockTimeoutMs, indexLockStaleMs}) {
+  const storeRoot = dataRoot ? path.resolve(dataRoot) : '';
   // CodeBuddy 的 HistoryManager 用目录锁保护工作区索引。进程被重启/终止时锁
   // 目录会残留：此时直接 mkdir 永远 EEXIST，切回账号/归属迁移会一直失败。
   // 过期锁按 mtime 判定（官方锁每 5 秒续期，20 秒未续期即视为死锁）并回收；
@@ -25,22 +37,34 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     if (!row || !validId(row.id) || !validId(row.user_id) || typeof row.cwd !== 'string' || !path.isAbsolute(row.cwd)) throw Error('CodeBuddy 会话归属或工作区无效');
     rows.set(row.id, row);
   }
-  function bases(id) {
-    const row=rows.get(id);
+  function basesFor(row) {
     if(!row) throw Error('未找到 CodeBuddy 会话归属');
     const workspace=crypto.createHash('md5').update(path.normalize(row.cwd)).digest('hex');
     const base=[row.user_id,'CodeBuddyIDE',row.user_id];
     return [
-      ['workspace/sessions', [...base,'history',workspace,id].join('/')],
-      ['tasks', [...base,'plan-task',workspace,id].join('/')],
-      ['file-history', [...base,'check-point',workspace,id].join('/')],
-      ['codebuddy-file-tree', [...base,'file-tree',workspace,id].join('/')],
+      ['workspace/sessions', [...base,'history',workspace,row.id].join('/')],
+      ['tasks', [...base,'plan-task',workspace,row.id].join('/')],
+      ['file-history', [...base,'check-point',workspace,row.id].join('/')],
+      ['codebuddy-file-tree', [...base,'file-tree',workspace,row.id].join('/')],
     ];
   }
-  function safe(relative) {
+  function bases(id) { return basesFor(rows.get(id)); }
+  // 软删恢复前判断正文/附件是否还在：面板删除会永久清理文件，只剩目录行，
+  // 直接把 deleted_at 清回去会得到一个看得见但打不开的空壳会话。
+  function hasContent(row) {
+    if (!row || !validId(row.id) || !validId(row.user_id) || typeof row.cwd !== 'string' || !path.isAbsolute(row.cwd)) return false;
+    for (const [, relative] of basesFor(row)) {
+      if (fs.existsSync(safe(relative))) return true;
+    }
+    for (const relative of modernTargets(row.id)) {
+      if (fs.existsSync(safeStore(relative))) return true;
+    }
+    return false;
+  }
+  function safeAt(base,relative) {
     const parts=relative.split('/');
     if(parts.some(p=>!p || p==='.' || p==='..' || /[\\\x00]/.test(p))) throw Error('无效的会话文件路径');
-    let target=path.resolve(root);
+    let target=path.resolve(base);
     for(const part of parts) {
       target=path.join(target,part);
       try {if(fs.lstatSync(target).isSymbolicLink()) throw Error('会话目录包含符号链接');}
@@ -48,12 +72,94 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     }
     return target;
   }
+  function safe(relative) { return safeAt(root,relative); }
+  function safeStore(relative) {
+    if(!storeRoot) throw Error('未配置 CodeBuddy 新会话数据目录');
+    return safeAt(storeRoot,relative);
+  }
+  function modernKeyOf(key) {
+    if(key.startsWith('projects/') || key.startsWith('artifact-index/')) return key;
+    if(key==='file-history/__session__' || key.startsWith('file-history/__session__/')) return 'store/'+key;
+    return null;
+  }
+  function isModernKey(key) {
+    return key.startsWith('projects/') || key.startsWith('store/') || key.startsWith('artifact-index/');
+  }
+  function modernRelative(key,id) {
+    let match=/^projects\/([^/]+)\/__session__\.jsonl$/.exec(key);
+    if(match) return 'projects/'+match[1]+'/'+id+'.jsonl';
+    match=/^projects\/([^/]+)\/__session__(?:\/(.*))?$/.exec(key);
+    if(match) return 'projects/'+match[1]+'/'+id+(match[2]?'/'+match[2]:'');
+    if(key===STORE_FILE_HISTORY_PREFIX) return 'file-history/'+id;
+    if(key.startsWith(STORE_FILE_HISTORY_PREFIX+'/')) return 'file-history/'+id+'/'+key.slice(STORE_FILE_HISTORY_PREFIX.length+1);
+    if(key==='artifact-index/__session__.json') return 'artifact-index/'+id+'.json';
+    return null;
+  }
   function relativeFor(key,id) {
+    const modern=modernRelative(key,id);
+    if(modern) return modern;
     for(const [prefix,relative] of bases(id)) {
       const lead=prefix+'/__session__/';
       if(key.startsWith(lead)) return relative+'/'+key.slice(lead.length);
     }
     throw Error('CodeBuddy 会话归档格式不兼容');
+  }
+  function resolvePath(key,id) {
+    const relative=relativeFor(key,id);
+    return isModernKey(key) ? safeStore(relative) : safe(relative);
+  }
+  function archivePath(key,id) {
+    let match=/^projects\/([^/]+)\/__session__\.jsonl$/.exec(key);
+    if(match) return 'projects/'+match[1]+'/'+id+'.jsonl';
+    match=/^projects\/([^/]+)\/__session__(?:\/(.*))?$/.exec(key);
+    if(match) return 'projects/'+match[1]+'/'+id+(match[2]?'/'+match[2]:'');
+    if(key===STORE_FILE_HISTORY_PREFIX) return 'file-history/'+id;
+    if(key.startsWith(STORE_FILE_HISTORY_PREFIX+'/')) return 'file-history/'+id+'/'+key.slice(STORE_FILE_HISTORY_PREFIX.length+1);
+    if(key==='artifact-index/__session__.json') return 'artifact-index/'+id+'.json';
+    for(const prefix of LEGACY_KEY_PREFIXES) {
+      const lead=prefix+'/__session__';
+      if(key===lead) return prefix+'/'+id;
+      if(key.startsWith(lead+'/')) return prefix+'/'+id+'/'+key.slice(lead.length+1);
+    }
+    throw Error('CodeBuddy 会话归档格式不兼容');
+  }
+  function archiveKey(relative,oldId) {
+    const escaped=oldId.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    let match=new RegExp('^projects/([^/]+)/'+escaped+'\\.jsonl$').exec(relative);
+    if(match) return 'projects/'+match[1]+'/__session__.jsonl';
+    match=new RegExp('^projects/([^/]+)/'+escaped+'/(.+)$').exec(relative);
+    if(match) return 'projects/'+match[1]+'/__session__/'+match[2];
+    // 新版 dataRoot/file-history 与旧树 file-history 归档路径同形；统一落到
+    // 新版 store 键，写出到 safeStore，绝不回写旧历史根。
+    match=new RegExp('^file-history/'+escaped+'(?:/(.+))?$').exec(relative);
+    if(match) return STORE_FILE_HISTORY_PREFIX+(match[1]?'/'+match[1]:'');
+    if(relative==='artifact-index/'+oldId+'.json') return 'artifact-index/__session__.json';
+    match=new RegExp('^(workspace/sessions|tasks|codebuddy-file-tree)/'+escaped+'/(.+)$').exec(relative);
+    if(match) return match[1]+'/__session__/'+match[2];
+    throw Error('CodeBuddy 会话归档格式不兼容');
+  }
+  function rebindTranscriptLine(line,aliases,id) {
+    if(!line.trim()) return line;
+    let record;
+    try {record=JSON.parse(line);}catch{throw Error('CodeBuddy 会话消息文件未写完或已损坏');}
+    if(!record || typeof record!=='object' || Array.isArray(record) || typeof record.type!=='string') throw Error('CodeBuddy 消息格式不受支持');
+    if(record.sessionId===id || !aliases.includes(record.sessionId)) return line;
+    record.sessionId=id;
+    return JSON.stringify(record)+(line.endsWith('\r')?'\r':'');
+  }
+  // 工作区目录里的 .json 既可能是单个 JSON 文档，也可能是逐行 JSON（JSONL）。
+  // 例如 modify_backup_v2 的 commit.json：header 行 + 多条索引数组 + 收尾行。
+  // 统一按单文档 JSON.parse 会让 CodeDaddy 自己导出的归档无法再导入。
+  function parseWorkspaceJsonText(text) {
+    try { return { kind: 'single', value: JSON.parse(text) }; } catch (_) {}
+    const lines = String(text).split('\n');
+    const values = [];
+    let any = false;
+    for (const line of lines) {
+      if (!line.trim()) { values.push(undefined); continue; }
+      try { values.push(JSON.parse(line)); any = true; } catch (_) { return null; }
+    }
+    return any ? { kind: 'lines', values } : null;
   }
   function normalize(value,aliases) {
     if(Array.isArray(value)) return value.map(v=>normalize(v,aliases));
@@ -62,6 +168,19 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
   }
   function snapshot(_root,id,aliases=[]) {
     const known=Array.from(new Set([id,...aliases])), files=new Map();let totalBytes=0;
+    // 新正文与 WorkBuddy 同构，直接复用通用快照的 JSONL 解析、别名归一与缓存。
+    // 旧历史树仍然并入同一快照，避免只修新会话却把旧会话的正文/附件漏掉。
+    const modern=storeRoot && typeof sync.readSnapshot==='function' ? sync.readSnapshot(storeRoot,id,aliases) : null;
+    if(modern) {
+      for(const [key,file] of modern.files) {
+        const mapped=modernKeyOf(key);
+        if(!mapped) continue;
+        if(!file.sourcePath) file.sourcePath=path.join(storeRoot,file.relative);
+        files.set(mapped,file);
+        totalBytes+=Number(file.size) || (file.bytes ? file.bytes.length : 0);
+      }
+    }
+    const modernFileCount=files.size;
     function visit(relative,key) {
       const file=safe(relative);let stat;
       try{stat=fs.lstatSync(file);}catch(e){if(e.code==='ENOENT')return;throw e;}
@@ -74,28 +193,35 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
       if(bytes.length!==stat.size || stat.mtimeMs!==after.mtimeMs || stat.ctimeMs!==after.ctimeMs)throw Error('会话文件正在变化');
       let semantic=hash(bytes);
       if(key.startsWith('workspace/sessions/') && file.endsWith('.json')) {
-        let json;try{json=JSON.parse(bytes);}catch{throw Error('CodeBuddy 会话文件未写完或已损坏');}
-        semantic=hash(JSON.stringify(normalize(json,known)));
+        const parsed=parseWorkspaceJsonText(bytes.toString('utf8'));
+        if(!parsed)throw Error('CodeBuddy 会话文件未写完或已损坏');
+        semantic=parsed.kind==='single'
+          ? hash(JSON.stringify(normalize(parsed.value,known)))
+          : hash(parsed.values.map(v=>v===undefined?'':JSON.stringify(normalize(v,known))).join('\n'));
       }
       files.set(key,{relative,sourcePath:file,bytes,hash:hash(bytes),semantic,size:stat.size,mode:stat.mode&0o777,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs});totalBytes+=stat.size;
     }
     for(const [prefix,relative] of bases(id)) visit(relative,prefix+'/__session__');
     const indexKey='workspace/sessions/__session__/index.json',indexFile=files.get(indexKey);
-    let records=null;
+    const modernRecords=modern && Array.isArray(modern.records) ? modern.records : null;
+    let legacyRecords=null;
     if(indexFile) {
       const index=JSON.parse(indexFile.bytes);
       if(!Array.isArray(index.messages))throw Error('CodeBuddy 消息索引格式不兼容');
-      records=index.messages.map(entry=>{
+      legacyRecords=index.messages.map(entry=>{
         if(!validId(entry.id))throw Error('CodeBuddy 消息标识无效');
         const file=files.get('workspace/sessions/__session__/messages/'+entry.id+'.json');
         if(!file)throw Error('CodeBuddy 会话缺少消息文件');
         return file.semantic;
       });
-      if(!records.length)throw Error('会话消息文件没有消息，未同步');
-    } else if(files.size) throw Error('CodeBuddy 会话缺少消息索引');
-    const result={root:path.resolve(root),id,aliases:known,files,totalBytes,records,transcriptKey:indexFile?indexKey:null};
+      if(!legacyRecords.length && !modernRecords)throw Error('会话消息文件没有消息 未同步');
+    } else if(files.size>modernFileCount && !modernRecords) throw Error('CodeBuddy 会话缺少消息索引');
+    const records=modernRecords || legacyRecords;
+    const transcriptKey=(modern && modern.transcriptKey) || (indexFile?indexKey:null);
+    const result={root:path.resolve(root),id,aliases:known,files,totalBytes,records,transcriptKey};
     result.reread=()=>snapshot(null,id,known);
     result.resolveRelative=key=>relativeFor(key,id);
+    result.resolvePath=key=>resolvePath(key,id);
     result.rewriteBytes=(key,file,target)=>{
       if(!key.startsWith('workspace/sessions/') || !key.endsWith('.json')) return null;
       const rewrite=value=>{
@@ -124,6 +250,81 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     }
     for(const [,relative] of bases(id))await visit(relative);
     return {totalBytes,fingerprint:hash(JSON.stringify(markers))};
+  }
+  async function modernMarkers(id) {
+    const markers=[];let totalBytes=0;
+    if(!storeRoot) return {totalBytes,fingerprint:hash(JSON.stringify(markers))};
+    async function visit(relative) {
+      const file=safeStore(relative);let stat;
+      try {stat=await fs.promises.lstat(file);}catch(error){if(error.code==='ENOENT')return;throw error;}
+      if(stat.isSymbolicLink())return;
+      markers.push([relative,stat.size,stat.mtimeMs,stat.ctimeMs]);
+      if(stat.isDirectory()) {
+        for(const name of (await fs.promises.readdir(file)).sort()) {
+          if(name.startsWith('.') || /\.(?:lock|tmp|bak)$/.test(name))continue;
+          await visit(relative+'/'+name);
+        }
+      } else if(stat.isFile())totalBytes+=stat.size;
+      else throw Error('不支持的会话文件类型');
+    }
+    const projects=safeStore('projects');
+    let stat;
+    try {stat=await fs.promises.lstat(projects);}catch(error){if(error.code!=='ENOENT')throw error;stat=null;}
+    if(stat && stat.isDirectory() && !stat.isSymbolicLink()) {
+      for(const entry of await fs.promises.readdir(projects,{withFileTypes:true})) {
+        if(!entry.isDirectory() || entry.isSymbolicLink())continue;
+        await visit('projects/'+entry.name+'/'+id+'.jsonl');
+        await visit('projects/'+entry.name+'/'+id);
+      }
+    }
+    // 新版 dataRoot 的另外两个会话目录同样进入指纹与体积口径。
+    await visit('file-history/'+id);
+    await visit('artifact-index/'+id+'.json');
+    return {totalBytes,fingerprint:hash(JSON.stringify(markers))};
+  }
+  async function sessionFingerprint(id) {
+    const [legacy,modern]=await Promise.all([fileMarkers(id),modernMarkers(id)]);
+    return {totalBytes:Math.max(legacy.totalBytes,modern.totalBytes),fingerprint:hash(JSON.stringify([legacy.fingerprint,modern.fingerprint]))};
+  }
+  function modernTargets(id) {
+    if(!storeRoot) return [];
+    const result=['file-history/'+id,'artifact-index/'+id+'.json'];
+    try {
+      const projects=safeStore('projects');
+      if(!fs.lstatSync(projects).isDirectory() || fs.lstatSync(projects).isSymbolicLink())return result;
+      for(const entry of fs.readdirSync(projects,{withFileTypes:true})) {
+        if(!entry.isDirectory() || entry.isSymbolicLink())continue;
+        result.push('projects/'+entry.name+'/'+id+'.jsonl','projects/'+entry.name+'/'+id);
+      }
+    } catch(error) {if(error.code!=='ENOENT')throw error;}
+    return result;
+  }
+  // 会话体积取两处落点的较大值：新落点（projects/file-history）是当前正文，
+  // 旧树只有未迁移的历史；两者都在时取较大值，既不会把新会话算成 0 B，也不会
+  // 把同一份正文重复相加。未登记的会话（工作目录无效）只按新落点算。
+  async function contentSizes(ids) {
+    const list = Array.from(new Set((Array.isArray(ids) ? ids : []).map(value => String(value == null ? '' : value).trim()).filter(Boolean)));
+    const result = new Map();
+    if (!list.length) return result;
+    if (storeRoot && typeof sync.readSessionSizes === 'function') {
+      let modern = null;
+      try { modern = await sync.readSessionSizes(storeRoot, list); } catch (_) { modern = null; }
+      for (const id of list) {
+        const value = modern && modern.get(id);
+        result.set(id, typeof value === 'number' && Number.isFinite(value) ? value : null);
+      }
+    } else for (const id of list) result.set(id, null);
+    for (const id of list) {
+      let legacy;
+      try { legacy = (await fileMarkers(id)).totalBytes; } catch (_) { continue; }
+      const current = result.get(id);
+      const modernKnown = typeof current === 'number' && Number.isFinite(current);
+      // 新落点读失败（null）绝不能压成 0：0 会被 daemon 当成「正文为空的草稿」隐藏，
+      // 把「读不出来」伪装成「没有正文」。只有两处都确认是 0 才算空会话。
+      if (!modernKnown && !(legacy > 0)) { result.set(id, null); continue; }
+      result.set(id, Math.max(modernKnown ? current : 0, legacy));
+    }
+    return result;
   }
   // CodeDaddy keeps each conversation's request log inside the owning account's
   // history tree. Statistics read that tree instead of the live session
@@ -163,14 +364,110 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
         }
       }
     }
+    if(storeRoot) {
+      const projects=path.join(storeRoot,'projects');
+      for(const project of directories(projects)) {
+        const base=path.join(projects,project.name);
+        let entries;
+        try {entries=fs.readdirSync(base,{withFileTypes:true});}catch(_){continue;}
+        for(const entry of entries) {
+          if(!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith('.jsonl'))continue;
+          const id=entry.name.slice(0,-6);
+          if(!validId(id))continue;
+          const owner=String((rows.get(id) || {}).user_id || '');
+          if(owner && excludedOwners.has(owner))continue;
+          const file=path.join(base,entry.name);
+          files.push(file);owners.set(file,id);
+          if(owner)accounts[id]=owner;
+        }
+      }
+    }
     const value = {files,source:'local-codebuddy-requests',sessionAccounts:accounts,
       sourceSession:file=>owners.get(file) || '',
-      readRecords:text=>{const index=parseIndex(text);return Array.isArray(index.requests)?index.requests:[];}};
+      readRecords:text=>{
+        const trimmed=String(text || '').trim();
+        if(!trimmed)return [];
+        try {const index=JSON.parse(trimmed);if(index && Array.isArray(index.requests))return index.requests;}catch(_){}
+        // token-stats 会对返回项做 JSON.stringify 再 JSON.parse：这里必须先解析成
+        // 对象，否则 JSONL 行会变成字符串并在统计阶段被整体跳过。单行损坏/未写完
+        // 只跳过该行，保留同文件其余可解析记录。
+        const records=[];
+        for(const line of text.split(/\r?\n/)) {
+          if(!line.trim())continue;
+          try {records.push(JSON.parse(line));}catch(_){/* 损坏或未写完的行不阻断整份统计 */}
+        }
+        return records;
+      }};
     tokenIndex = {at:Date.now(),excludedKey,value};
     return value;
   }
-  function collect(id) {
-    return [...snapshot(null,id).files].map(([key,file])=>({path:key.replace('/__session__/','/'+id+'/'),source:file.sourcePath,size:file.size}));
+  // 轻量定位会话主记录：只枚举 projects 目录与 lstat 主记录文件，不调用
+  // snapshot()/collect()，不读取文件内容，也不遍历附件目录。返回的 path 均是
+  // 合法会话归档路径，可直接用于「不含附件」导出与 fork 定位。
+  // 返回结构：{ id, files: [{ path, key, source, size, role }], transcripts: [...] }
+  // - 新版：projects/<proj>/<id>.jsonl（role=transcript，同时进入 transcripts）
+  // - 旧版：workspace/sessions/<id>/index.json 与 messages/*.json
+  function locateSessionRecordFiles(id) {
+    if(!validId(id))throw Error('无效的会话 ID');
+    const files=[],transcripts=[];
+    const add=entry=>{files.push(entry);return entry;};
+    if(storeRoot) {
+      const projects=safeStore('projects');
+      let entries=[];
+      try {
+        const stat=fs.lstatSync(projects);
+        if(stat.isDirectory() && !stat.isSymbolicLink())entries=fs.readdirSync(projects,{withFileTypes:true});
+      } catch(error) {if(error.code!=='ENOENT')throw error;}
+      for(const entry of entries) {
+        if(!entry.isDirectory() || entry.isSymbolicLink())continue;
+        const relative='projects/'+entry.name+'/'+id+'.jsonl';
+        let source,stat;
+        try {source=safeStore(relative);stat=fs.lstatSync(source);}
+        catch(error) {if(error.code==='ENOENT')continue;throw error;}
+        if(!stat.isFile() || stat.isSymbolicLink())continue;
+        const item=add({path:relative,key:'projects/'+entry.name+'/__session__.jsonl',source,size:stat.size,role:'transcript'});
+        transcripts.push(item);
+      }
+    }
+    if(rows.has(id)) {
+      const base=bases(id).find(([prefix])=>prefix==='workspace/sessions');
+      if(base) {
+        const [prefix,relativeBase]=base;
+        const addLegacy=(relative,role)=>{
+          let source,stat;
+          try {source=safe(relativeBase+'/'+relative);stat=fs.lstatSync(source);}
+          catch(error) {if(error.code==='ENOENT')return null;throw error;}
+          if(!stat.isFile() || stat.isSymbolicLink())return null;
+          return add({path:prefix+'/'+id+'/'+relative,key:prefix+'/__session__/'+relative,source,size:stat.size,role});
+        };
+        addLegacy('index.json','legacy-index');
+        let names=[];
+        try {
+          const messages=safe(relativeBase+'/messages');
+          const stat=fs.lstatSync(messages);
+          if(stat.isDirectory() && !stat.isSymbolicLink())names=fs.readdirSync(messages).sort();
+        } catch(error) {if(error.code!=='ENOENT')throw error;}
+        for(const name of names) {
+          if(!/^[A-Za-z0-9_-]{1,200}\.json$/.test(name))continue;
+          addLegacy('messages/'+name,'legacy-message');
+        }
+      }
+    }
+    return {id,files,transcripts,registered:rows.has(id)};
+  }
+  function collect(id,options={}) {
+    if(options && options.recordsOnly) {
+      // 不含附件：走轻量定位（含旧版 workspace/sessions 主记录），不碰附件目录。
+      return locateSessionRecordFiles(id).files.map(({path:filePath,source,size})=>({path:filePath,source,size}));
+    }
+    const entries=new Map();
+    for(const [key,file] of snapshot(null,id).files) {
+      const archive=archivePath(key,id);
+      // 新旧 file-history 归档路径同形时以新版为准，避免归档内出现重复路径。
+      if(entries.has(archive) && !isModernKey(key))continue;
+      entries.set(archive,{path:archive,source:file.sourcePath,size:file.size});
+    }
+    return [...entries.values()];
   }
   async function restore(archive,newId,staged) {
     const oldId=String(archive.record?.id || '');if(!validId(oldId))throw Error('会话归档 ID 无效');
@@ -178,8 +475,8 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     try {
       for(const entry of archive.files || []) {
         if(typeof entry.path!=='string')throw Error('会话归档路径无效');
-        const key=entry.path.replace('/'+oldId+'/','/__session__/');
-        const target=safe(relativeFor(key,newId));
+        const key=archiveKey(entry.path,oldId);
+        const target=resolvePath(key,newId);
         if(targets.has(target))throw Error('会话归档路径重复');targets.add(target);
         fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});
         if(staged)await fs.promises.copyFile(entry.source,target,fs.constants.COPYFILE_EXCL);
@@ -194,8 +491,30 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
             if(value && typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,identityKeys.has(k)&&v===oldId?newId:rewrite(v)]));
             return value;
           };
-          let json;try{json=JSON.parse(await fs.promises.readFile(target,'utf8'));}catch{throw Error('CodeBuddy 会话归档格式不兼容');}
-          await fs.promises.writeFile(target,JSON.stringify(rewrite(json)),{mode:0o600});
+          const rawText=await fs.promises.readFile(target,'utf8');
+          const parsed=parseWorkspaceJsonText(rawText);
+          if(!parsed)throw Error('CodeBuddy 会话归档格式不兼容');
+          const rewritten=parsed.kind==='single'
+            ? JSON.stringify(rewrite(parsed.value))
+            : parsed.values.map(v=>v===undefined?'':JSON.stringify(rewrite(v))).join('\n');
+          await fs.promises.writeFile(target,rewritten,{mode:0o600});
+        } else if(/^projects\/[^/]+\/__session__\.jsonl$/.test(key)) {
+          const text=await fs.promises.readFile(target,'utf8');
+          const rewritten=text.split('\n').map(line=>rebindTranscriptLine(line,[oldId],newId)).join('\n');
+          await fs.promises.writeFile(target,rewritten,{mode:0o600});
+        } else if(key==='artifact-index/__session__.json') {
+          const text=await fs.promises.readFile(target,'utf8');
+          let value;
+          try {value=JSON.parse(text);} catch(_) {throw Error('CodeBuddy 会话产物索引格式不兼容');}
+          const artifacts=Array.isArray(value)?value:value && value.artifacts;
+          if(!Array.isArray(artifacts))throw Error('CodeBuddy 会话产物索引格式不兼容');
+          let changed=false;
+          for(const artifact of artifacts) {
+            if(artifact && artifact._meta && artifact._meta.ownerConversationId===oldId) {
+              artifact._meta.ownerConversationId=newId;changed=true;
+            }
+          }
+          if(changed)await fs.promises.writeFile(target,JSON.stringify(value),{mode:0o600});
         }
       }
       snapshot(null,newId);
@@ -479,12 +798,15 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     try {
       for(const id of ids) {
         undo.push(await removeIndex(id));
-        for(const [,relative] of bases(id)) {
-          const original=safe(relative);
-          if(!fs.existsSync(original))continue;
-          const temporary=original+'.codedaddy-delete-'+crypto.randomUUID();
-          fs.renameSync(original,temporary);staged.push(temporary);
-          undo.push(()=>fs.renameSync(temporary,original));
+        const legacy=bases(id).map(([,relative])=>relative);
+        for(const [resolve,relatives] of [[safe,legacy],[safeStore,modernTargets(id)]]) {
+          for(const relative of relatives) {
+            const original=resolve(relative);
+            if(!fs.existsSync(original))continue;
+            const temporary=original+'.codedaddy-delete-'+crypto.randomUUID();
+            fs.renameSync(original,temporary);staged.push(temporary);
+            undo.push(()=>fs.renameSync(temporary,original));
+          }
         }
       }
       await write();
@@ -498,13 +820,24 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     for(const file of staged)await fs.promises.rm(file,{recursive:true,force:true}).catch(()=>{});
     return staged.length;
   }
-  function remove(id) {removeIndexSync(id);let count=0;for(const [,relative] of bases(id)){const file=safe(relative);if(fs.existsSync(file)){fs.rmSync(file,{recursive:true});count++;}}return count;}
-  return {register,collect,tokenOptions,restore,remove,snapshot,publish,commit,deleteSessions,recoverMigrations,inspectMigration,
+  function remove(id) {
+    removeIndexSync(id);let count=0;
+    const legacy=bases(id).map(([,relative])=>relative);
+    for(const [resolve,relatives] of [[safe,legacy],[safeStore,modernTargets(id)]]) {
+      for(const relative of relatives) {
+        const file=resolve(relative);
+        if(fs.existsSync(file)){fs.rmSync(file,{recursive:true});count++;}
+      }
+    }
+    return count;
+  }
+  return {register,collect,locateSessionRecordFiles,tokenOptions,restore,remove,snapshot,publish,commit,deleteSessions,recoverMigrations,inspectMigration,hasContent,
+    sessionSizes:contentSizes,
     get journalPath(){return journalPath;},
     sync:{...sync,readSnapshot:snapshot,readSnapshotAsync:async(...args)=>snapshot(...args),
-      readSessionSizes:async(_root,ids)=>{const result=new Map();for(const id of ids){try{result.set(id,(await fileMarkers(id)).totalBytes);}catch{result.set(id,null);}}return result;},
-      readSessionFingerprintAsync:async(_root,id)=>(await fileMarkers(id)).fingerprint,
-      readSessionQuickFingerprintAsync:async(_root,id)=>(await fileMarkers(id)).fingerprint,
+      readSessionSizes:async(_root,ids)=>contentSizes(ids),
+      readSessionFingerprintAsync:async(_root,id)=>(await sessionFingerprint(id)).fingerprint,
+      readSessionQuickFingerprintAsync:async(_root,id)=>(await sessionFingerprint(id)).fingerprint,
     },
   };
 }

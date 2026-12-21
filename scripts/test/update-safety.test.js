@@ -2,7 +2,9 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
@@ -136,7 +138,7 @@ test('shared downloader rejects oversized content-length before writing a body',
 
 test('macOS download path reuses the bounded downloader and requires SHA-256 for every source', () => {
   assert.match(daemon, /return downloadUrlToFile\(updateState\.dmgUrl, tempTarget/);
-  assert.doesNotMatch(daemon, /Gitee 镜像未提供 SHA-256，跳过完整性校验/);
+  assert.doesNotMatch(daemon, /Gitee 镜像未提供 SHA-256 跳过完整性校验/);
   assert.match(daemon, /if \(!expectSha\) \{\s*\/\/ GitHub 与 Gitee 镜像都必须提供可信摘要/);
 });
 
@@ -208,16 +210,29 @@ test('Linux updater installs the verified deb and restarts the new daemon', () =
   assert.match(daemon, /if \(IS_LINUX\) \{\n\s*const asset = selectReleaseAsset\(rel, \{ profileId: PROFILE\.id, deb: true, arch: process\.arch \}\);/);
   assert.match(daemon, /const debPath = path\.join\(UPDATE_DIR, updatePrefix \+ updateState\.latest \+ '\.deb'\)/);
   assert.match(daemon, /spawn\('bash', \[\n\s*scriptPath, debPath, PROFILE\.id, DATA_DIR/);
+  assert.match(daemon, /scriptPath, debPath, PROFILE\.id, DATA_DIR, String\(ACTUAL_PORT\), applyLog, attempt\.id, __dirname, checked\.digest/,
+    '必须把已校验的 SHA-256 传给安装脚本');
   const apply = readSource('apply-update-linux.sh');
-  assert.match(apply, /pkexec "\$DPKG_BIN" -i "\$DEB"/, '优先走 PolicyKit 图形授权');
+  assert.match(apply, /pkexec "\$BASH_BIN" -c "\$code" bash "\$DEB"/, '优先走 PolicyKit 图形授权');
+  assert.match(apply, /declare -f root_install/, 'root 侧逻辑必须取自内存而不是用户可写脚本文件');
+  assert.match(apply, /sha256sum -- "\$stage\/package\.deb"/, 'root 侧必须复核复制后的安装包摘要');
+  assert.match(apply, /if \[ "\$actual" != "\$expect" \]; then/, '摘要不一致必须拒绝安装');
+  assert.match(apply, /declare -f root_restore/, '回滚也必须走 root 侧内存代码');
+  assert.match(apply, /pkexec "\$BASH_BIN" -c "\$code" bash "\$ROLLBACK_TAR"/, '回滚经 bash -c 执行内存代码');
+  assert.match(apply, /case "\$first" in\n\s*-\|d\)/, '回滚包只允许普通文件与目录');
+  assert.doesNotMatch(apply, /local deb="\$1" expect="\$2" dpkg_bin="\$3" stage/, 'stage 必须是全局变量，否则 EXIT trap 清理无效');
+  assert.match(apply, /非法上级目录条目/, '回滚包必须校验条目，拒绝 .. 路径');
   assert.match(apply, /sudo -n true/, '无图形会话时允许免密 sudo');
   assert.match(apply, /setsid nohup env/, '安装后必须脱离旧 daemon 启动新版');
   assert.match(apply, /WBSWITCH_PROFILE="\$PROFILE"/, '重启时必须沿用原 profile');
   assert.match(apply, /WBSWITCH_DATA_DIR="\$DATA_DIR"/, '重启时必须沿用原数据目录');
 });
 
-test('Windows update check tries GitHub and Gitee with the same sticky source order', () => {
+test('Windows update check tries Gitee first, then GitHub with the same sticky source order', () => {
   assert.match(daemon, /const order = updateSourceOrder\(\);/);
+  assert.match(daemon, /const UPDATE_SOURCES = \[\s*\{ id: 'gitee'/, '国内加速源必须排在第一位');
+  assert.match(daemon, /const mirror = list\.find\(\(s\) => s\.id === 'gitee'\)/, 'Gitee 可用时必须固定优先');
+  assert.match(daemon, /const sticky = rest\.find/, '其余源仍按上次成功的粘性源补齐');
   assert.match(daemon, /httpsGet\(source\.api\)/);
   assert.match(daemon, /httpsGetPowerShell\(source\.api, UPDATE_REQ_TIMEOUT\)/);
   assert.match(daemon, /source=\$\{updateState\.source\}/);
@@ -259,7 +274,7 @@ test('manual Setup keeps a pre-install backup and restores it on incomplete inst
 
 // 更新完成后 daemon 会换进程，但版本号可能完全不变（同版本重建包、重发同号
 // 补丁、或本地版本已经高于远端）。旧实现只比版本号字符串，于是新 daemon 明明
-// 已经起来了，面板仍然判定「还没就绪」，一路停在「启动较慢，请稍候…」直到
+// 已经起来了，面板仍然判定「还没就绪」，一路停在「启动较慢 请稍候」直到
 // 120 秒超时——用户看到的就是「最后一步卡死，重启也一样」。
 test('重启等待用服务身份（pid/buildId）判定完成，不只比版本号', () => {
   const inject = readSource('inject.js');
@@ -401,7 +416,7 @@ test('VBS 启动失败也写统一回执，watchdog 不抢占活动更新', () =
   const watchdog = readSource('watchdog.js');
   assert.match(watchdog, /failUpdateAttempt, isUpdateAttemptActive/);
   assert.match(watchdog, /function reconcileUpdateAttempt\(/);
-  assert.match(watchdog, /更新尝试正在运行，watchdog 退出以避免旧版 daemon 抢跑/);
+  assert.match(watchdog, /更新尝试正在运行 watchdog 退出以避免旧版 daemon 抢跑/);
 });
 
 // 5.2.0.7 → 5.2.0.8 的 CodeDaddy 更新失败链：apply-update.ps1 进入 restart
@@ -412,7 +427,7 @@ test('restart/verify/rollback 阶段 watchdog 必须启动 daemon，不能继续
   const watchdog = readSource('watchdog.js');
   assert.match(watchdog, /activeAttempt\.stage === 'restart' \|\| activeAttempt\.stage === 'verify' \|\| activeAttempt\.stage === 'rollback'/);
   assert.match(watchdog, /watchdog 启动新版 daemon 供脚本校验/);
-  assert.match(watchdog, /log\('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版'\)/);
+  assert.match(watchdog, /log\('检测到活动更新尝试 watchdog 退出 等待更新脚本启动新版'\)/);
 });
 
 test('Linux 更新在新版无法启动时回滚旧文件并恢复旧版 daemon', () => {
@@ -751,7 +766,7 @@ test('daemon 重启后从磁盘恢复已下载并校验的更新包', () => {
     /if \(!updateState\.downloaded \|\| !updateState\.verified \|\| !updateState\.packagePath\) \{\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*restoreDownloadedUpdateState\(\);/,
     '安装入口发现内存态缺失时必须先尝试从磁盘恢复'
   );
-  assert.match(applyBlock, /尚未下载并校验更新包，请先点击「立即更新」完成下载后再安装/, '恢复失败时文案要给出可操作指引');
+  assert.match(applyBlock, /尚未下载并校验更新包 请先点击立即更新完成下载后再安装/, '恢复失败时文案要给出可操作指引');
 });
 
 // 安装脚本被安全软件拦截时 apply.log 永远不会出现，旧逻辑只能干等 30 分钟；
@@ -760,7 +775,7 @@ test('安装脚本 30 秒无回执快速失败，前端宽限与阶段回执判�
   assert.match(daemon, /const APPLY_START_GRACE_MS = 30 \* 1000;/, '启动回执宽限必须是 30 秒');
   assert.match(daemon, /function applyScriptStarted\(attemptId, startedAt, applyLogPath\)/, '必须能判断脚本是否真正启动');
   assert.match(daemon, /updateDebug\('apply-never-started'/, '快速失败要留下调试记录');
-  assert.match(daemon, /安装脚本未能启动（可能被安全软件拦截）/, '失败文案必须指向安全软件');
+  assert.match(daemon, /安装脚本未能启动 可能被安全软件拦截/, '失败文案必须指向安全软件');
   assert.match(daemon, /errorCode: 'no-receipt'/, '未启动属于需要手动处理的终态');
   const inject = readSource('inject.js');
   assert.match(inject, /Date\.now\(\) - applyRequestedAt < 30000/, '前端「未接管」宽限必须放宽到 30 秒');
@@ -846,6 +861,257 @@ test('VBS 启动参数双写引号转义，并拒绝含 CR/LF 的参数', () => 
     const argv = parseWindowsCommandLine('powershell.exe -File ' + quoteArgument(sample));
     assert.deepEqual(argv, ['powershell.exe', '-File', sample], '转义后必须还原成同一个参数: ' + sample);
   }
+});
+
+test('apply-update.vbs 保持纯 ASCII 与 CRLF，避免 WSH 按 ANSI 代码页解析吞掉换行', (t) => {
+  // 5.2.0.11/5.2.0.12 的回归：WSH 用系统 ANSI 代码页（中文 Windows 为 CP936）读取 .vbs，
+  // UTF-8 中文注释在 CP936 下会把换行吞进双字节字符，导致编译阶段就报「缺少语句」，
+  // 更新脚本根本起不来（wscript 弹窗，daemon 30 秒后判 apply-never-started）。
+  const raw = fs.readFileSync(path.join(root, 'apply-update.vbs'));
+  assert.equal(
+    Array.from(raw).some((byte) => byte > 0x7f),
+    false,
+    'apply-update.vbs 不能包含非 ASCII 字节，中文文案用 ChrW() 拼装'
+  );
+  const latin = raw.toString('latin1');
+  assert.equal((latin.match(/(?<!\r)\n/g) || []).length, 0, 'apply-update.vbs 必须使用 CRLF 换行');
+  assert.ok(latin.includes('\r\n'), 'apply-update.vbs 不能是单行文件');
+  if (process.platform !== 'win32') return;
+  const dir = temporaryDir(t);
+  const copy = path.join(dir, 'apply-update-check.vbs');
+  fs.writeFileSync(copy, raw);
+  const result = spawnSync('cscript.exe', ['//nologo', copy], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  if (result.error && result.error.code === 'ENOENT') return;
+  assert.equal(result.error, undefined, 'cscript 编译检查不应抛出异常: ' + (result.error && result.error.message));
+  assert.equal((result.stderr || '').trim(), '', 'apply-update.vbs 必须能通过 VBScript 编译: ' + result.stderr);
+  // 无参数运行只走 WScript.Quit 1，不创建任何外部进程。
+  assert.equal(result.status, 1);
+});
+
+// ── ISSUE #79：安装阶段 verify 超时、Setup code=1、VBS 弹窗与日志乱码 ─────────
+function writePowerShellHarness(dir, name, body) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, '\uFEFF' + body, 'utf8');
+  return file;
+}
+
+function runPowerShellHarness(dir, name, body) {
+  const file = writePowerShellHarness(dir, name, body);
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  });
+  assert.equal(result.error, undefined, 'PowerShell 测试不应抛错: ' + (result.error && result.error.message));
+  return result;
+}
+
+function runPowerShellHarnessAsync(dir, name, body) {
+  const file = writePowerShellHarness(dir, name, body);
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], {
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('PowerShell 测试超时'));
+    }, 30000);
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
+    child.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+}
+
+test('verify 等待容忍慢响应、按 DataDir 重读 token，避免 2 秒超时与无 token 误报', async (t) => {
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /\[string\]\$DataDir = ''/);
+  assert.match(apply, /function Read-ApplyApiToken/);
+  assert.match(apply, /-TimeoutSec \$probeTimeoutSec/);
+  assert.match(apply, /\$probeMaxTimeoutSec = 8/);
+  assert.doesNotMatch(apply, /-TimeoutSec 2\b/, '2 秒超时会误判正在启动的新版 daemon');
+  assert.match(apply, /X-WorkDaddy-Token/);
+  assert.match(apply, /-TokenAvailable \$tokenAvailable/);
+  assert.match(daemon, /'-DataDir', DATA_DIR,/);
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const token = 'a'.repeat(64);
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ url: req.url, token: req.headers['x-workdaddy-token'] || '' });
+    // 模拟 daemon 启动期事件循环阻塞：超过旧脚本 2 秒超时，但小于新脚本 8 秒。
+    setTimeout(() => {
+      const authed = (req.headers['x-workdaddy-token'] || '') === token;
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({
+        ok: true,
+        version: '5.2.0.13',
+        buildId: 'build-1',
+        privilege: 'standard',
+        profile: { id: 'codebuddy-cn' },
+        ...(authed ? { pid: 12345 } : {}),
+      }));
+    }, 3200);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const dataDir = path.join(dir, 'data');
+  const appDir = path.join(dir, 'app');
+  fs.mkdirSync(path.join(appDir, 'scripts'), { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.api-token'), token + '\n');
+  fs.writeFileSync(path.join(dataDir, 'ui-port.json'), JSON.stringify({ profileId: 'codebuddy-cn', port }));
+  fs.writeFileSync(path.join(appDir, 'scripts', 'daemon.js'), '// placeholder');
+
+  const start = apply.indexOf('function Read-ApplyApiToken');
+  const end = apply.indexOf('function Invoke-ApplySetupInstaller');
+  assert.ok(start >= 0 && end > start, '等待 daemon 的函数段必须可定位');
+  const waitFunctions = apply.slice(start, end);
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    `$Profile = 'codebuddy-cn'`,
+    `$Port = ${port}`,
+    `$DataDir = '${dataDir.replace(/'/g, "''")}'`,
+    `$AppDir = '${appDir.replace(/'/g, "''")}'`,
+    'function Write-ApplyLog { param([string]$Message) }',
+    'function Assert-DaemonStatusIdentity {',
+    '  param($Status, $Port, $ExpectedProfile, $ExpectedVersion, $ExpectedDaemonScript, [string]$ExpectedBuildId = "", [bool]$TokenAvailable = $true, [string]$TokenFile = "")',
+    '  if (-not $TokenAvailable) { throw "missing token" }',
+    '  if ($null -eq $Status -or $Status.pid -isnot [int]) { throw "missing pid" }',
+    '  if ($Status.profile.id -cne $ExpectedProfile) { throw "profile mismatch" }',
+    '  if ($Status.version -cne $ExpectedVersion) { throw "version mismatch" }',
+    '}',
+    waitFunctions,
+    `$deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)`,
+    `try {`,
+    `  $status = Wait-ApplyDaemonReady -ExpectedVersion '5.2.0.13' -ExpectedBuildId 'build-1' -Deadline $deadline`,
+    `  Write-Output ('READY pid=' + $status.pid)`,
+    `} catch {`,
+    `  Write-Output ('FAILED ' + $_.Exception.Message)`,
+    `  exit 1`,
+    `}`,
+  ].join('\n');
+  const result = await runPowerShellHarnessAsync(dir, 'wait-daemon.ps1', harness);
+  assert.equal(result.status, 0, '慢响应 daemon 应通过 verify: ' + result.stdout + result.stderr);
+  assert.match(result.stdout, /READY pid=12345/);
+  assert.ok(requests.length >= 1, '必须实际请求 /api/status');
+  assert.equal(requests[0].token, token, '请求必须携带从 DataDir 读取的 X-WorkDaddy-Token');
+});
+
+test('无 .api-token 时身份校验给出明确错误而不是笼统字段错误', (t) => {
+  const boundary = readSource('windows-process-boundary.ps1');
+  assert.match(boundary, /未读到 \.api-token，无法验证 daemon 身份/);
+  assert.match(boundary, /TokenAvailable/);
+  if (process.platform !== 'win32') return;
+  const fn = boundary.match(/function Assert-DaemonStatusIdentity \{[\s\S]*?\n\}\n/);
+  assert.ok(fn, 'Assert-DaemonStatusIdentity 必须可定位');
+  const dir = temporaryDir(t);
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    fn[0],
+    `$status = '{"ok":true,"version":"5.2.0.13","privilege":"standard","profile":{"id":"workbuddy-cn"}}' | ConvertFrom-Json`,
+    `try {`,
+    `  Assert-DaemonStatusIdentity -Status $status -Port 47832 -ExpectedProfile 'workbuddy-cn' -ExpectedVersion '5.2.0.13' -ExpectedDaemonScript 'C:\\WorkDaddy\\scripts\\daemon.js' -TokenAvailable $false -TokenFile 'C:\\Data\\.api-token'`,
+    `  Write-Output 'NO_ERROR'`,
+    `  exit 1`,
+    `} catch {`,
+    `  Write-Output ('ERR=' + $_.Exception.Message)`,
+    `}`,
+  ].join('\n');
+  const result = runPowerShellHarness(dir, 'assert-identity.ps1', harness);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout, /NO_ERROR/);
+  assert.match(result.stdout, /ERR=.*\.api-token/);
+});
+
+test('Setup.exe 静默安装 code=1 会延迟重试并给出手动安装包路径', () => {
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /function Invoke-ApplySetupInstaller/);
+  assert.match(apply, /\/LOG="' \+ \$setupLog \+ '"/, '必须保留 Inno 安装日志便于定位 code=1');
+  assert.match(apply, /\$exitCode -eq 1 -and \$installAttempt -lt 2/, 'code=1 必须延迟重试一次');
+  const helper = apply.slice(apply.indexOf('function Invoke-ApplySetupInstaller'), apply.indexOf('function Rollback-App'));
+  assert.match(helper, /Stop-WorkBuddyForUpdate/, '重试前必须再次清理可能残留的客户端进程');
+  assert.match(helper, /请手动运行安装包/, '最终失败必须附上安装包路径');
+  assert.match(apply, /Invoke-ApplySetupInstaller -Package \$SrcPackage -TargetDir \$AppDir -LogDir \$LogDir/);
+});
+
+test('apply-update.vbs 全局错误保护、无弹窗，UTF-8 写入不带 BOM', (t) => {
+  const rawVbs = fs.readFileSync(path.join(root, 'apply-update.vbs'), 'utf8');
+  const vbs = readSource('apply-update.vbs');
+  assert.match(vbs, /On Error Resume Next\r?\nSet shell = CreateObject\("WScript\.Shell"\)/,
+    '全局初始化必须先开启 On Error Resume Next');
+  assert.match(vbs, /If Err\.Number <> 0 Then\r?\n\s*FailAndQuit/, 'COM 创建失败必须写失败回执并退出');
+  assert.match(vbs, /Sub FailAndQuit/);
+  assert.doesNotMatch(vbs, /On Error GoTo 0/, '不能关闭错误保护让 WSH 弹出运行时错误窗口');
+  assert.doesNotMatch(vbs, /MsgBox/, 'apply-update.vbs 不得弹窗');
+  assert.match(vbs, /AppendUtf8/, '失败回执必须走统一编码写入');
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const helperStart = rawVbs.indexOf('Sub AppendUtf8');
+  const helperEnd = rawVbs.indexOf('Sub WriteSpawnFailureReceipt');
+  assert.ok(helperStart >= 0 && helperEnd > helperStart, 'UTF-8 写入函数必须可定位');
+  const harness = [
+    'Option Explicit',
+    rawVbs.slice(helperStart, helperEnd),
+    'WriteUtf8 WScript.Arguments(0), "first " & ChrW(&H4E2D) & vbCrLf',
+    'AppendUtf8 WScript.Arguments(0), "second " & ChrW(&H6587) & vbCrLf',
+  ].join('\r\n');
+  const scriptPath = path.join(dir, 'utf8-helpers.vbs');
+  const outputPath = path.join(dir, 'utf8-helpers.log');
+  fs.writeFileSync(scriptPath, harness, 'latin1');
+  const result = spawnSync('cscript.exe', ['//nologo', scriptPath, outputPath], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const bytes = fs.readFileSync(outputPath);
+  assert.notEqual(bytes[0], 0xEF, 'UTF-8 输出不能带 BOM');
+  assert.equal(bytes.toString('utf8'), 'first 中\r\nsecond 文\r\n');
+});
+
+test('apply.log 统一写 UTF-8 无 BOM，并清理旧版本残留 BOM', (t) => {
+  const apply = readSource('apply-update.ps1');
+  assert.doesNotMatch(apply, /Add-Content[^\n]*-Encoding UTF8/);
+  assert.match(apply, /\[IO\.File\]::AppendAllText/);
+  assert.match(apply, /New-Object System\.Text\.UTF8Encoding\(\$false\)/);
+  assert.match(apply, /Remove-Utf8Bom/);
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const logPath = path.join(dir, 'apply.log');
+  fs.writeFileSync(logPath, '\uFEFF第一行\r\n', 'utf8');
+  const start = apply.indexOf('function Write-ApplyLog');
+  const end = apply.indexOf('function Stop-ApplyTranscript');
+  assert.ok(start >= 0 && end > start, '日志函数段必须可定位');
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    `$script:LogPath = '${logPath.replace(/'/g, "''")}'`,
+    apply.slice(start, end),
+    'Remove-Utf8Bom -Path $script:LogPath',
+    "Write-ApplyLog 'line-two'",
+  ].join('\n');
+  const result = runPowerShellHarness(dir, 'apply-log.ps1', harness);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const bytes = fs.readFileSync(logPath);
+  assert.notEqual(bytes[0], 0xEF, '日志文件不能残留 BOM');
+  const text = bytes.toString('utf8');
+  assert.ok(text.includes('第一行'), '已有 UTF-8 中文不能被破坏');
+  assert.ok(text.includes('line-two'));
 });
 
 // ── Task 6.3：更新阶段枚举（F15）───────────────────────────────────────────

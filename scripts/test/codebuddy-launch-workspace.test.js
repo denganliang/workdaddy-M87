@@ -28,7 +28,7 @@ test('folderUri 解码失败时返回空串而不是抛错', () => {
   assert.equal(decodeFolderUri('file:///%E0%A4%A'), '');
 });
 
-test('取最近一个真实存在的项目文件夹，跳过临时工作区和已删除目录', () => {
+test('取最近一个真实存在的项目文件夹 跳过临时工作区和已删除目录', () => {
   const storage = {
     backupWorkspaces: {
       folders: [

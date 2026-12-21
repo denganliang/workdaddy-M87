@@ -57,7 +57,7 @@ function brandPanelSource(text, options = {}) {
   const source = String(text == null ? '' : text);
   const brand = String(options.brand || '').trim();
   const base = String(options.base || '').trim();
-  if (!brand) throw new Error('品牌化失败：brand 不能为空');
+  if (!brand) throw new Error('品牌化失败 brand 不能为空');
   if (base === 'WorkDaddy' || !source.includes('WorkDaddy')) {
     return { text: source, changed: false, protectedTokens: [] };
   }
@@ -76,16 +76,16 @@ function brandPanelSource(text, options = {}) {
   out = out.split('WorkDaddy').join(brand);
   out = out.split(brandSlot).join(brand);
   slots.forEach(([slot, token]) => { out = out.split(slot).join(token); });
-  if (out.includes('\u0000')) throw new Error('品牌化失败：占位符未完全还原');
+  if (out.includes('\u0000')) throw new Error('品牌化失败 占位符未完全还原');
   const invalid = invalidHeaderNames(out);
   if (invalid.length) {
-    throw new Error('品牌化失败：替换后出现非法 HTTP 头名 ' + invalid.join(', ') + '（头名不允许空格/非 ASCII）');
+    throw new Error('品牌化失败 替换后出现非法 HTTP 头名 ' + invalid.join(', ') + ' 头名不允许空格和 非 ASCII 字符');
   }
   const before = new Set((source.match(HEADER_TOKEN_RE) || []));
   const after = new Set((out.match(HEADER_TOKEN_RE) || []));
   const missing = Array.from(before).filter((token) => !after.has(token));
   if (missing.length) {
-    throw new Error('品牌化失败：协议头名被改写 ' + missing.join(', ') + '（daemon 只认原头名）');
+    throw new Error('品牌化失败 协议头名被改写 ' + missing.join(', ') + ' daemon 只认原头名');
   }
   return { text: out, changed: out !== source, protectedTokens: tokens };
 }
@@ -108,10 +108,10 @@ function main(argv) {
   try {
     const result = brandPanelFile(filePath, { base, brand });
     if (!result.changed) return 0;
-    console.log('==> 面板品牌化: WorkDaddy -> ' + brand + '（保护 ' + result.protectedTokens.length + ' 个协议标识）');
+    console.log('==> 面板品牌化: WorkDaddy -> ' + brand + ' 保护 ' + result.protectedTokens.length + ' 个协议标识');
     return 0;
   } catch (error) {
-    console.error('错误：' + (error && error.message ? error.message : error));
+    console.error('错误 ' + (error && error.message ? error.message : error));
     return 1;
   }
 }

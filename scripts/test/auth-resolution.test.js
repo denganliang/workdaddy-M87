@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { spawnSync } = require('node:child_process');
 
 const lib = require('../lib.js');
 const sync = require('../automation-account-sync.js');
@@ -327,9 +328,40 @@ test('恢复登录快照：有原始字节时写回，原本没有登录文件�
   assert.equal(fs.existsSync(file), false, '原本未登录时不能把临时账号留在登录位');
 });
 
+test('原本未登录（快照无文件）时恢复仍按 uid 清理临时切号生成的登录文件', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-auth-snapshot-empty-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const authDir = path.join(root, 'auth');
+  const authFile = path.join(authDir, 'workbuddy-desktop.info');
+  const libPath = path.join(__dirname, '..', 'lib.js');
+  const script = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    `const lib = require(${JSON.stringify(libPath)});`,
+    'const authFile = process.env.WBSWITCH_AUTH_FILE;',
+    'const dir = path.dirname(authFile);',
+    'fs.mkdirSync(dir, { recursive: true });',
+    "const tempFile = path.join(dir, 'workbuddy-desktop.tmp-login.info');",
+    "fs.writeFileSync(tempFile, JSON.stringify({ account: { uid: 'uid-temp' }, auth: { accessToken: 'header.payload.signature' } }));",
+    "const result = lib.restoreAuthSnapshot({ file: '', bytes: null, files: [] }, { removeUids: ['uid-temp'] });",
+    "process.stdout.write(JSON.stringify({ restored: result.restored, tempExists: fs.existsSync(tempFile), authExists: fs.existsSync(authFile) }));",
+  ].join('\n');
+  const run = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, WBSWITCH_AUTH_FILE: authFile, WBSWITCH_DATA_DIR: path.join(root, 'data') },
+    encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr || run.stdout);
+  const output = JSON.parse(run.stdout);
+  assert.equal(output.tempExists, false, '无登录快照也必须清掉临时账号新建的登录文件');
+  assert.equal(output.authExists, false, '没有原始登录文件时不能写回任何登录位');
+  assert.equal(output.restored, true, '清理完成应返回成功状态');
+});
+
 test('daemon 与面板接线：状态摘要、降级展示、运行拦截、提示文案都必须存在', () => {
   const daemon = sourceOf('daemon.js');
   assert.match(daemon, /const authSummary = cachedAuthResolutionSummary\(\);/, '/api/status 必须计算登录解析摘要');
+  assert.match(daemon, /resetAuthSummaryCache\(\);/, '切号失效当前账号缓存时必须同时失效登录摘要缓存');
+  assert.match(daemon, /resetAuthSummaryCache = \(\) => \{ authSummaryCache = \{ at: 0, value: null \}; \};/, '登录摘要 2 秒缓存必须可被账号缓存失效联动清空');
   assert.match(daemon, /status\.authFile = authSummary\.file;/, 'authFile 与摘要必须来自同一次解析，别再扫一遍 auth 目录');
   assert.match(daemon, /status\.auth = authSummary;/, '/api/status 必须暴露登录解析摘要');
   assert.match(daemon, /status\.automations = automationSchedulingState\(\);/, '/api/status 必须说明账号范围任务的调度情况');
@@ -345,17 +377,17 @@ test('daemon 与面板接线：状态摘要、降级展示、运行拦截、提�
   assert.match(daemon, /degradedReason: c\.degradedReason \|\| ''/, 'currentAccount 必须如实暴露凭据不可用');
   assert.match(daemon, /exportTasks\(readDisplayAutomations\(\)\.tasks/, '导出要与面板可见集一致，否则勾选后静默导出 0 条');
 
-  assert.match(daemon, /return '账号未识别，请先登录';/, '拦截文案要短，不带解释');
-  assert.match(daemon, /当前账号未识别，跳过定时任务与会话同步/, '账号未识别时跳过跨账号同步不能静默');
+  assert.match(daemon, /return '账号未识别 请先登录';/, '拦截文案要短，不带解释');
+  assert.match(daemon, /当前账号未识别 跳过定时任务与会话同步/, '账号未识别时跳过跨账号同步不能静默');
 
   const inject = sourceOf('inject.js');
   assert.match(inject, /automationAccountContextNotice/, '面板必须把账号未识别说清楚');
   assert.match(inject, /wbs-auto-notice/, '面板提示需要独立样式');
   assert.match(inject, /automationState\.accountContext = accountContext/, '面板必须保存快照里的账号上下文');
-  assert.match(inject, /return '账号未识别，' \+ scoped \+ ' 个任务暂不调度';/, '提示保持一行，不带解释说明');
-  assert.match(inject, /return '账号未识别，' \+ scheduled \+ ' 个任务将按原账号临时切号执行';/, '有可用备份时必须说明会实际执行');
-  assert.match(inject, /'账号未识别，\{n\} 个任务将按原账号临时切号执行': 'Account not identified/, '切号执行提示必须有英文词条');
-  assert.match(inject, /'账号未识别，\{n\} 个任务暂不调度': 'Account not identified · \{n\} tasks not scheduled'/, '词条必须以实际文本开头，数字才可能被占位符捕获');
+  assert.match(inject, /return '账号未识别 ' \+ scoped \+ ' 个任务暂不调度';/, '提示保持一行，不带解释说明');
+  assert.match(inject, /return '账号未识别 ' \+ scheduled \+ ' 个任务将按原账号临时切号执行';/, '有可用备份时必须说明会实际执行');
+  assert.match(inject, /'账号未识别 \{n\} 个任务将按原账号临时切号执行': 'Account not identified/, '切号执行提示必须有英文词条');
+  assert.match(inject, /'账号未识别 \{n\} 个任务暂不调度': 'Account not identified · \{n\} tasks not scheduled'/, '词条必须以实际文本开头，数字才可能被占位符捕获');
   assert.doesNotMatch(inject, /账号上下文未知：任务数据完好/, '旧的长句提示必须删掉');
   assert.match(inject, /'凭据不可读': 'Credentials unreadable'/, '凭据不可读要有短词条');
   assert.match(inject, /list\.innerHTML = notice \+ '<div class="wbs-auto-empty">暂无自动化任务<\/div>'; applyI18n\(list\);/, '空列表分支也要走一遍翻译');

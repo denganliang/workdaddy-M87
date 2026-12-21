@@ -42,7 +42,8 @@ function Find-Executable {
     [string]$ExplicitPath,
     [string[]]$Candidates,
     [string]$CommandName,
-    [string]$MissingMessage
+    [string]$MissingMessage,
+    [switch]$PreferCandidates
   )
 
   if ($ExplicitPath) {
@@ -51,12 +52,26 @@ function Find-Executable {
     throw "找不到指定的 ${CommandName}: $resolved"
   }
 
+  # bash.exe 在装有 WSL 的机器上会先解析到 System32\bash.exe，直接走它会失败；
+  # 构建需要的是 Git for Windows 自带的 Git Bash，所以候选路径优先且排除 System32。
+  $fromPath = $null
   $command = Get-Command $CommandName -ErrorAction SilentlyContinue
   if ($command -and $command.Source -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
-    return $command.Source
+    $source = $command.Source
+    if (-not $PreferCandidates -or $source -notmatch '\\Windows\\(System32|Sysnative|SysWOW64)\\') {
+      $fromPath = $source
+    }
   }
-  foreach ($candidate in $Candidates) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+  if ($PreferCandidates) {
+    foreach ($candidate in $Candidates) {
+      if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    if ($fromPath) { return $fromPath }
+  } else {
+    if ($fromPath) { return $fromPath }
+    foreach ($candidate in $Candidates) {
+      if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
   }
   throw $MissingMessage
 }
@@ -157,13 +172,28 @@ try {
   $profileIds = @($buildProducts.PSObject.Properties.Name)
   if ($profileIds.Count -ne 4) { throw "构建矩阵必须恰好包含四种产品，实际为 $($profileIds.Count)。" }
 
-  $gitBashCandidates = @(
+  # Git Bash 探测统一复用 release-local.js 的 findGitBash：它会从 GIT_BASH_PATH、
+  # 常见安装目录、PATH 中的 git.exe 逐级回推，并排除 WSL 的 System32\bash.exe。
+  # 这里之前只查 Program Files，便携版 Git / PATH 中已有的 Git Bash 全部漏掉，
+  # 一键发布也因此在不装标准 Git 的机器上直接失败。
+  $resolvedBash = ''
+  if (-not $GitBashPath) {
+    $bashResolver = Join-Path $scriptsRoot 'release-local.js'
+    # PowerShell 5 用系统 ANSI 解码 node 的 UTF-8 标准输出，中文路径会被解成乱码；
+    # 用 base64 透传再用 UTF-8 解码，D:\软件下载\Git 这类目录才不会找不到 bash.exe。
+    $bashOutput = & $nodeCommand.Source -e "const p=require(process.argv[1]).findGitBash(); process.stdout.write(Buffer.from(p,'utf8').toString('base64'))" $bashResolver 2>$null
+    if ($LASTEXITCODE -eq 0 -and $bashOutput) {
+      try { $resolvedBash = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($bashOutput -join '').Trim())) }
+      catch { $resolvedBash = '' }
+    }
+  }
+  $gitBashCandidates = @($resolvedBash) + @(
     (Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'),
     (Join-Path ${env:ProgramFiles} 'Git\usr\bin\bash.exe'),
     (Join-Path ${env:ProgramFiles(x86)} 'Git\bin\bash.exe'),
     (Join-Path ${env:ProgramFiles(x86)} 'Git\usr\bin\bash.exe')
   )
-  $bash = Find-Executable $GitBashPath $gitBashCandidates 'bash.exe' '找不到 Git Bash（bash.exe），请安装 Git for Windows 或使用 -GitBashPath 指定路径。'
+  $bash = Find-Executable $GitBashPath $gitBashCandidates 'bash.exe' '找不到 Git Bash（bash.exe），请安装 Git for Windows、设置 GIT_BASH_PATH，或使用 -GitBashPath 指定路径。' -PreferCandidates
 
   $isccCandidates = @(
     (Join-Path ${env:LOCALAPPDATA} 'Programs\Inno Setup 6\ISCC.exe'),

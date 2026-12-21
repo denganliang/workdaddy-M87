@@ -61,7 +61,7 @@ test('BUILD_RUNTIME_FILES 覆盖运行时传递依赖', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));
   const files = new Set(profiles.BUILD_RUNTIME_FILES);
-  for (const required of ['daemon.js', 'inject.js', 'update-service.js', 'rotation-plan.js']) {
+  for (const required of ['daemon.js', 'inject.js', 'update-service.js']) {
     assert.ok(files.has(required), `${required} 必须随包发布`);
   }
   assert.ok(fs.existsSync(path.join(__dirname, '..', 'check-powershell.ps1')));
@@ -93,6 +93,16 @@ test('三端分发包都携带 NOTICE 与许可文件', () => {
   assert.match(mac, /Contents\/Resources\/\$license_file/, 'dmg 许可文件应放在 Contents/Resources');
   const win = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-zip.sh'), 'utf8');
   assert.match(win, /for license_file in NOTICE LICENSE LICENSE\.AGPL-3\.0\.txt/, 'Windows 包必须复制许可文件');
+});
+
+test('Windows staging 保留运行期品牌 SVG，只剔除 macOS 专属资产', () => {
+  const win = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-zip.sh'), 'utf8');
+  assert.doesNotMatch(win, /rm -rf "\$STAGE\/scripts\/assets"/, '不能整目录删除运行期 assets');
+  assert.match(win, /assets\/workdaddy-logo\.svg assets\/workbuddy-buddy-mark\.svg/, '运行期品牌 SVG 必须进入硬校验');
+  assert.match(win, /assets\/workdaddy-app-icon-source\.svg/, '面板图标源必须进入硬校验');
+  assert.match(win, /WorkDaddy\.icns/, '只剔除 macOS 图标');
+  assert.match(win, /macos-dmg-background\.svg/, '只剔除 macOS DMG 背景');
+  assert.match(win, /rm -rf "\$STAGE\/scripts\/assets\/dmg-layout"/, '只剔除 macOS dmg-layout');
 });
 
 test('四产品三端图标进入构建，面板内嵌图标与源文件同步', () => {

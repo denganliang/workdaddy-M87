@@ -138,8 +138,13 @@ function ConvertTo-WorkDaddyProcessRecord {
 
 function Test-CimProcessDisappearedError {
   param([Parameter(Mandatory = $true)]$ErrorRecord)
-  $text = [string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord
-  return $text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)'
+  $text = ([string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord).Trim()
+  if ($text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)') { return $true }
+  # 中文 Windows 的 WMI ObjectNotFound 文本只有「找不到」，既没有 HRESULT 也没有
+  # not found。按英文匹配会把它当成「进程行无法验证」，于是退出客户端、恢复备份
+  # 永远失败关闭在「无法确认客户端进程状态」，而进程其实已经退掉。
+  # 只认结尾的「找不到/未找到」：Resolve-Path 的「找不到路径 '...'。」不会命中。
+  return $text -match '(找不到|未找到)\s*$'
 }
 
 function ConvertTo-WorkDaddyProcessRecordIfPresent {
@@ -371,7 +376,7 @@ function Get-AuthenticatedWorkDaddyStatus {
       -UseBasicParsing `
       -Uri ("http://127.0.0.1:$Port/api/status") `
       -Headers @{ 'X-WorkDaddy-Token' = $token } `
-      -TimeoutSec 3 `
+      -TimeoutSec 8 `
       -ErrorAction Stop
     $status = $response.Content | ConvertFrom-Json -ErrorAction Stop
   } catch {
@@ -565,13 +570,20 @@ function Assert-DaemonStatusIdentity {
     [Parameter(Mandatory = $true)][string]$ExpectedProfile,
     [Parameter(Mandatory = $true)][ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })][string]$ExpectedVersion,
     [Parameter(Mandatory = $true)][string]$ExpectedDaemonScript,
-    [string]$ExpectedBuildId = ''
+    [string]$ExpectedBuildId = '',
+    [bool]$TokenAvailable = $true,
+    [string]$TokenFile = '.api-token'
   )
   $statusPid = 0
   if ($null -eq $Status -or
       (($Status.pid -isnot [int]) -and ($Status.pid -isnot [long])) -or
-      [int64]$Status.pid -le 0 -or [int64]$Status.pid -gt [int]::MaxValue -or
-      (@('standard', 'elevated') -notcontains [string]$Status.privilege) -or
+      [int64]$Status.pid -le 0 -or [int64]$Status.pid -gt [int]::MaxValue) {
+    if (-not $TokenAvailable) {
+      throw "未读到 .api-token，无法验证 daemon 身份（$TokenFile）"
+    }
+    throw 'daemon 状态身份字段无效'
+  }
+  if ((@('standard', 'elevated') -notcontains [string]$Status.privilege) -or
       [string]$Status.profile.id -cne $ExpectedProfile) {
     throw 'daemon 状态身份字段无效'
   }

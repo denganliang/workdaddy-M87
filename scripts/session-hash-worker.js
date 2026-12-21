@@ -20,7 +20,7 @@ async function hashFile(task) {
   }
   const after = await fs.promises.stat(task.file);
   if (task.expected && !sameFileStat(task.expected, after, size)) {
-    throw new Error('会话文件正在变化，请稍后重试');
+    throw new Error('会话文件正在变化 请稍后重试');
   }
   return {
     hash: hash.digest('hex'),

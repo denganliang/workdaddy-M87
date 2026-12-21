@@ -184,7 +184,6 @@ jobs:
               'scripts/profiles.js',
               'scripts/update-service.js',
               'scripts/renderer-api-bridge.js',
-              'scripts/rotation-plan.js',
               'scripts/profile-id.txt',
               'scripts/runtime/node/node.exe',
               'scripts/node_modules/ws/package.json',
@@ -342,7 +341,10 @@ jobs:
     name: Build macOS dmg packages
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: macos-latest
+    # macos-latest 指向 arm64 池，容量受限时会排队十几分钟后被取消
+    # （The job was not acquired by Runner of type hosted）；固定 Intel 池
+    # 避开 arm64 争抢，产物仍同时内含 arm64 与 x64 两套运行时。
+    runs-on: macos-15-intel
     timeout-minutes: 60
 
     steps:
@@ -353,6 +355,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: Cache macOS runtime toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            release/.cache
+            scripts/node_modules
+          key: macos-runtime-${{ runner.os }}-${{ runner.arch }}-node-22.23.1-ws-8.21.3
 
       - name: Validate macOS build inputs
         run: node -e "require('./scripts/profiles.js').validateBuildInputs(process.cwd(), 'macos')"
@@ -392,6 +402,15 @@ jobs:
           set -euo pipefail
           exec > >(tee -a "$PWD/mac-verify.log") 2>&1
           shopt -s nullglob
+          stop_smoke() {
+            kill "$smoke_pid" 2>/dev/null || true
+            for _ in $(seq 1 20); do
+              kill -0 "$smoke_pid" 2>/dev/null || break
+              sleep 0.25
+            done
+            kill -9 "$smoke_pid" 2>/dev/null || true
+            wait "$smoke_pid" 2>/dev/null || true
+          }
           dmgs=(release/macos/*.dmg)
           for dmg in "${dmgs[@]}"; do
             mnt="$(mktemp -d)"
@@ -433,7 +452,7 @@ jobs:
               if [ "$smoke_ok" != "1" ]; then
                 echo 'macOS 包内 daemon 未启动'
                 cat "$smoke_data/daemon.log"
-                kill "$smoke_pid" 2>/dev/null || true
+                stop_smoke
                 exit 1
               fi
               smoke_token="$(cat "$smoke_data/.api-token" 2>/dev/null || true)"
@@ -443,12 +462,11 @@ jobs:
                 if [ "$code" != "200" ]; then
                   echo "macOS 包内接口 /api/${endpoint} 失败"
                   cat "$smoke_data/${endpoint}.json" 2>/dev/null || true
-                  kill "$smoke_pid" 2>/dev/null || true
+                  stop_smoke
                   exit 1
                 fi
               done
-              kill "$smoke_pid" 2>/dev/null || true
-              wait "$smoke_pid" 2>/dev/null || true
+              stop_smoke
             fi
             hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null
           done
@@ -733,7 +751,6 @@ jobs:
             'scripts/profiles.js',
             'scripts/update-service.js',
             'scripts/renderer-api-bridge.js',
-            'scripts/rotation-plan.js',
             'scripts/runtime/node/node.exe',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
@@ -838,6 +855,26 @@ jobs:
             release/windows/*-Portable-*.zip
             release/windows/SHA256SUMS.txt
 
+      - name: Resolve release notes
+        id: notes
+        if: steps.plan.outputs.release == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          # 版本说明约定放在 docs/releases/v<版本>.md：一级标题为版本号，其下依次且
+          # 仅含「更新」「修复」两个二级板块，内容只写本次变更。格式由 release-notes.js
+          # 校验，不合规即中止发布；存在且合规时作为 Release 正文，缺失或空白时回退到
+          # GitHub 自动生成的说明。Gitee 发行版沿用 GitHub 正文。
+          $bodyPath = (node scripts/release-notes.js --version $env:VERSION | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '版本说明文件解析失败' }
+          if ($bodyPath) {
+            "body_path=$bodyPath" >> $env:GITHUB_OUTPUT
+            Write-Host "使用版本说明: $bodyPath"
+          } else {
+            Write-Host "未提供 docs/releases/v$($env:VERSION).md，使用 GitHub 自动生成说明"
+          }
+
       - name: Publish GitHub Release
         if: steps.plan.outputs.release == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -845,7 +882,8 @@ jobs:
           tag_name: ${{ steps.plan.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: WorkDaddy ${{ steps.plan.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |
@@ -889,11 +927,19 @@ jobs:
             $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
 
+  # Gitee 分支镜像与发行版同步已移出 CI：GitHub 托管 runner 跨境直传 Gitee
+  # 实测只有约 50KB/s，741MB 资产需要一个多小时且会撞上作业超时。
+  # 版本发布后在本地运行：node scripts/gitee-publish-local.js --version <版本>
   smoke-portable:
     name: Portable package smoke test
-    needs: release
+    needs: [plan, release]
     # 冒烟只做探测：失败/超时记录日志即可，不能阻塞已经完成的发布。
     continue-on-error: true
+    # 同一版本已经发布时 plan 判成 already-released，release 作业的构建与上传步骤
+    # 全部跳过，不会留下任何构建产物；此时冒烟只拿到空目录，四个产品一律记成
+    # 「未找到便携包」再退出 1，把一次正常推送刷成失败。只有本次真的构建并上传了
+    # 包才冒烟。
+    if: needs.plan.outputs.release == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -912,6 +958,18 @@ jobs:
           pattern: WorkDaddy-Windows-*
           path: artifacts
           merge-multiple: true
+
+      - name: Check downloaded portable packages
+        shell: pwsh
+        run: |
+          # 上传遗漏、产物改名或下载模式写错，都会让后面四个产品同时退化成
+          # 「未找到便携包」。在这里先拦一次，并打出实际看到的文件名。
+          $zips = @(Get-ChildItem -LiteralPath 'artifacts' -File -Filter '*-Portable-*.zip' -ErrorAction SilentlyContinue)
+          $names = @($zips | ForEach-Object { $_.Name })
+          if ($names.Count -lt 4) {
+            throw "下载目录缺少便携包，期望至少 4 个 *-Portable-*.zip，实际 $($names.Count) 个（$($names -join ', ')）"
+          }
+          Write-Host "已下载 $($names.Count) 个便携包: $($names -join ', ')"
 
       - name: Smoke portable packages
         shell: pwsh

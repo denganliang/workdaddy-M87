@@ -22,6 +22,13 @@ function shouldRefreshAccessToken(auth, now = Date.now(), thresholdMs = DAY_MS) 
   return expiresAt === null || expiresAt <= now || expiresAt - now < thresholdMs;
 }
 
+// 服务端明确拒绝这份凭据：重试没有意义，只能重新登录。
+// 官方返回形如 `12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)`。
+const AUTH_REJECTED_PATTERN = /(^|\D)(401|403)(\D|$)|invalid_grant|revoked|unauthorized/i;
+function isAuthRejectedError(message) {
+  return AUTH_REJECTED_PATTERN.test(String(message || ''));
+}
+
 function responseMessage(payload, status) {
   if (payload && typeof payload === 'object') {
     const value = payload.message || payload.msg || payload.error;
@@ -38,10 +45,10 @@ function responseMessage(payload, status) {
 async function refreshAuthToken(auth, options = {}) {
   const original = auth && typeof auth === 'object' ? auth : {};
   const refreshToken = tokenValue(original, 'refreshToken', 'refresh_token');
-  if (!refreshToken) return { ok: false, auth: original, error: '缺少 refresh token，无法刷新' };
+  if (!refreshToken) return { ok: false, auth: original, error: '缺少 refresh token 无法刷新' };
 
   const apiHost = String(options.apiHost || '').replace(/\/$/, '');
-  if (!apiHost) return { ok: false, auth: original, error: '缺少认证 API 地址，无法刷新' };
+  if (!apiHost) return { ok: false, auth: original, error: '缺少认证 API 地址 无法刷新' };
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== 'function') return { ok: false, auth: original, error: '当前运行时不支持 fetch' };
 
@@ -98,4 +105,4 @@ async function refreshAuthToken(auth, options = {}) {
   return { ok: true, auth: next };
 }
 
-module.exports = { DAY_MS, normalizeTimestamp, shouldRefreshAccessToken, refreshAuthToken };
+module.exports = { DAY_MS, normalizeTimestamp, shouldRefreshAccessToken, isAuthRejectedError, refreshAuthToken };

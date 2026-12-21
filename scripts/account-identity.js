@@ -12,7 +12,7 @@ function accountIdentity(account = {}) {
   return 'wdent_' + crypto.createHash('sha256').update(JSON.stringify([rawUid, scope])).digest('hex');
 }
 
-const AMBIGUOUS_SESSION_ACCOUNT = '个人版与企业版共用官方会话 UID，无法可靠区分会话归属，已停止同步；账号备份和切换仍可使用';
+const AMBIGUOUS_SESSION_ACCOUNT = '个人版与企业版共用官方会话 UID 无法可靠区分会话归属 已停止同步 账号备份和切换仍可使用';
 function createSessionAccountResolver(accounts) {
   const byId = new Map(), byUid = new Map();
   for (const account of accounts) {

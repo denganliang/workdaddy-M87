@@ -86,6 +86,7 @@ function bindInputs(definitions = {}, supplied = {}) {
 function previewPackage(input, options = {}) {
   const {document,sha256} = readDocument(input);
   const runtime = options.runtime || {};
+  const profileId = options.profileId || runtime.profileId;
   const issues=[];
   const packaged = document.kind != null;
   const metadata = packaged ? {id:document.id,version:document.version} : null;
@@ -112,7 +113,7 @@ function previewPackage(input, options = {}) {
   const bound=bindInputs(inputs,options.values||{});
   bound.missing.forEach(name=>issues.push({code:'input_required',name}));
   let candidate=null;
-  try{candidate=validateTask({...task,id:task.id||'package_preview',variables:{...(task.variables||{}),...bound.values},...(requires?{requires}:{}),enabled:false});}
+  try{candidate=validateTask({...task,id:task.id||'package_preview',variables:{...(task.variables||{}),...bound.values},...(requires?{requires}:{}),enabled:false},profileId);}
   catch(error){issues.push({code:'invalid_task',message:error.message});}
   return {kind:packaged?'package':'legacy-task',compatible:issues.length===0,issues,sha256,package:metadata,inputs,analysis,task:candidate,executed:false};
 }

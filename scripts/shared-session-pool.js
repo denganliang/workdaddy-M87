@@ -11,7 +11,9 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { copyTreeSync } = require('./atomic-file-write.js');
 const { invalidateReadCache } = require('./session-db.js');
+const { invalidateAutoCopyConfigCache } = require('./lib.js');
 
 function text(value) {
   return value == null ? '' : String(value).trim();
@@ -19,6 +21,104 @@ function text(value) {
 
 function memberKey(uid, id) {
   return text(uid) + '\u0000' + text(id);
+}
+
+// 跨 lineage 认定「同一条会话」的时间窗。同一次执行被各账号各存一份时，创建
+// 时间落在同一秒；相邻两次执行至少相隔数分钟到数小时，所以一分钟足够把副本
+// 聚成一组，又不会把两次独立执行并进来。
+const LOGICAL_CLUSTER_WINDOW_MS = 60 * 1000;
+
+// 逻辑同一性需要的创建时间：缺失、非数字、0 与负数一律视为「未知」。0 会让整库
+// 聚到同一时刻，等于把不同执行硬并成一次，所以这类行不参与第二层。
+function logicalCreatedAt(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+// 一条会话参与第二层去重所需的全部证据，返回 null 表示不参与：
+// 没有空间 id 就无法证明「同空间」（老库没有该列时全为空，第二层因此自动跳过），
+// 没有标题无法区分未命名草稿，没有创建时间无法按时序切簇。
+function logicalIdentityFrom(id, spaceId, title, automationId, createdAt) {
+  if (!id || !spaceId || !title || !createdAt) return null;
+  return {
+    id,
+    spaceId,
+    title,
+    automationId,
+    createdAt,
+    key: spaceId + '\u0000' + title + '\u0000' + automationId,
+  };
+}
+
+// 原始数据库行版本（sharedPoolFingerprintTargets 直接吃 SELECT 结果）。
+// plan 侧用的是已归一化的条目，走 logicalIdentityFrom，不要混用字段命名。
+function logicalIdentityOf(row) {
+  return logicalIdentityFrom(
+    text(row && row.id),
+    text(row && row.space_id),
+    sessionTitleOf(row),
+    sessionAutomationIdOf(row),
+    logicalCreatedAt(row && row.created_at),
+  );
+}
+
+// 按「与簇首的时间差」切簇。若按相邻间隔判定，每 50 秒一条的执行会一路链下去，
+// 把整天的执行串成一簇；以簇首为锚点则窗口长度固定。单条簇不算候选。
+function clusterLogicalItems(sortedItems) {
+  const clusters = [];
+  let current = [];
+  for (const item of sortedItems) {
+    if (!current.length || item.createdAt - current[0].createdAt > LOGICAL_CLUSTER_WINDOW_MS) {
+      if (current.length > 1) clusters.push(current);
+      current = [item];
+      continue;
+    }
+    current.push(item);
+  }
+  if (current.length > 1) clusters.push(current);
+  return clusters;
+}
+
+// 第二层的分组 + 切簇。plan 与 sharedPoolFingerprintTargets 共用这一份实现：
+// 两边口径必须一致，少读一份指纹只会让组退化成冲突，多并一条却会误删会话。
+function logicalClusters(items) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!item || !item.key) continue;
+    if (!groups.has(item.key)) groups.set(item.key, []);
+    groups.get(item.key).push(item);
+  }
+  const clusters = [];
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((left, right) => (left.createdAt - right.createdAt) || left.id.localeCompare(right.id));
+    clusters.push(...clusterLogicalItems(group));
+  }
+  return clusters;
+}
+
+function sessionTitleOf(row) {
+  if (!row || typeof row !== 'object') return '';
+  return text(row.custom_title) || text(row.title);
+}
+
+// 定时任务会话的 session_settings 里带 conversationTags.automationId。同一空间
+// 里同名但属于两个定时任务的会话，必须带上任务 id 才不会被误并。
+function sessionAutomationIdOf(row) {
+  const raw = row && row.session_settings;
+  if (!raw) return '';
+  let settings = raw;
+  if (typeof raw === 'string') {
+    try {
+      settings = JSON.parse(raw);
+    } catch (_) {
+      return '';
+    }
+  }
+  if (!settings || typeof settings !== 'object') return '';
+  const tags = settings.conversationTags;
+  if (!tags || typeof tags !== 'object') return '';
+  return text(tags.automationId);
 }
 
 // 使用 session-sync 的语义哈希（忽略账号/会话 id 与 session-meta 激活事件），
@@ -79,7 +179,9 @@ function pickCanonical(candidates, context) {
  * 计算共享池开启前的去重计划。
  *
  * config: readAutoCopyConfig() 的返回值，只需要 sessions 与 sessionIndex。
- * rows: [{ id, user_id, updated_at, deleted_at }]，只传未删除的会话。
+ * rows: [{ id, user_id, updated_at, deleted_at, created_at, space_id, title,
+ *          custom_title, session_settings }]，只传未删除的会话。后五个字段只用于
+ *          跨 lineage 的逻辑去重，缺省时该层直接跳过，不影响第一层判定。
  * sizeById: Map<sessionId, bytes>
  * messageIds: Set<sessionId>，有正文消息文件的会话
  * messageFingerprintById: Map<sessionId, fingerprint>，消息内容语义指纹
@@ -122,14 +224,25 @@ function planSharedPoolDedupe(options = {}) {
       id,
       uid: text(row.user_id),
       updatedAt: Number(row.updated_at) || 0,
+      createdAt: Number(row.created_at) || 0,
+      spaceId: text(row.space_id),
+      title: sessionTitleOf(row),
+      automationId: sessionAutomationIdOf(row),
     });
   }
+  // 逻辑去重时仍要把删除项交回 lib 清理 lineage 记录，这里先记下每个 id 的所属。
+  // 同一个 id 可以同时挂在多条 lineage 上，必须记全部，detach 才清得干净。
+  const lineagesByMemberId = new Map();
+  const rememberLineage = (id, lineageId) => {
+    const list = lineagesByMemberId.get(id);
+    if (!list) lineagesByMemberId.set(id, [lineageId]);
+    else if (!list.includes(lineageId)) list.push(lineageId);
+  };
 
   const keep = [];
   const remove = [];
   const branches = [];
   const conflicts = [];
-  const detach = [];
 
   for (const lineageId of Object.keys(sessions)) {
     const lineage = sessions[lineageId];
@@ -142,18 +255,37 @@ function planSharedPoolDedupe(options = {}) {
       const uid = text(member && member.uid);
       if (!id || !uid || seenIds.has(id)) continue;
       seenIds.add(id);
+      rememberLineage(id, lineageId);
       const row = rowById.get(id);
       if (!row) continue;
       // 以数据库实际归属为准，避免 meta 中过期的 uid 干扰选择。
-      const item = { lineageId, uid: row.uid, id, updatedAt: row.updatedAt };
+      const item = { lineageId, uid: row.uid, id, updatedAt: row.updatedAt, createdAt: row.createdAt };
       if (member.branchCopy === true) branchMembers.push(item);
       else candidates.push(item);
     }
     if (!candidates.length && !branchMembers.length) continue;
-    // 分支副本属于用户主动分叉的内容，只脱离 lineage，不参与合并。
+    // 分叉副本默认豁免：branchCopy 的本意是「用户手动分叉的会话，不能合并」。
+    // 但同一次执行被各账号各存一份时也会带上 branchCopy，这类冗余副本必须能合并。
+    // 判据取「指纹与同源副本一致」且「创建时间与同源副本相差不超过一分钟」：
+    // 刚分叉、还没有新消息的会话虽然指纹也一致，创建时间却晚于原会话，保留。
+    const candidatesByFingerprint = new Map();
+    for (const item of candidates) {
+      const fingerprint = fingerprintFor(item.id);
+      if (!fingerprint) continue;
+      if (!candidatesByFingerprint.has(fingerprint)) candidatesByFingerprint.set(fingerprint, []);
+      candidatesByFingerprint.get(fingerprint).push(item);
+    }
     for (const item of branchMembers) {
+      const fingerprint = fingerprintFor(item.id);
+      const peers = fingerprint ? candidatesByFingerprint.get(fingerprint) : null;
+      const redundant = !!(peers && item.createdAt
+        && peers.some((peer) => peer.createdAt
+          && Math.abs(item.createdAt - peer.createdAt) <= LOGICAL_CLUSTER_WINDOW_MS));
+      if (redundant) {
+        candidates.push(item);
+        continue;
+      }
       branches.push(item);
-      detach.push(item);
     }
     if (candidates.length < 2) continue;
     const fingerprints = candidates.map((item) => fingerprintFor(item.id));
@@ -169,7 +301,6 @@ function planSharedPoolDedupe(options = {}) {
       };
       conflicts.push(conflict);
       branches.push(...candidates);
-      detach.push(...candidates);
       continue;
     }
     const canonical = pickCanonical(candidates, context);
@@ -178,11 +309,185 @@ function planSharedPoolDedupe(options = {}) {
     for (const item of candidates) {
       if (item.id === canonical.id) continue;
       remove.push(item);
-      detach.push(item);
     }
   }
 
-  return { keep, remove, branches, conflicts, detach, lineages: keep.length };
+  // 第二层去重：跨 lineage 的逻辑同一性。
+  //
+  // 第一层只能合并「有同步记录」的副本。共享池把三个账号的会话归到同一个账号
+  // 之后，同一次定时任务执行会在面板里出现三遍：它们来自三条互不相干的 lineage，
+  // 第一层永远比不到一起，于是用户看到「开了共享池，会话反而变多」。这里按
+  // 「同空间 + 同标题 + 同定时任务 + 创建时间相距不超过一分钟」聚成一组，再要求
+  // 内容指纹完全一致才淘汰；指纹缺失或不同一律整组保留，只记一条 conflicts。
+  //
+  // 第一层已裁决的会话分两类：remove / branches 不再参与第二层；第一层的 keep
+  // 作为锚点参与聚簇但不参与重选。这样「同一次执行有两份在一条 lineage 里只剩
+  // 一份、第三份单独在另一条 lineage」时，孤行能找到同簇的锚点被清掉，而锚点
+  // 本身始终保留，keep 与 remove 也不会互相覆盖。
+  const keepIds = new Set(keep.map((item) => item.id));
+  const claimedIds = new Set();
+  for (const item of remove) if (!keepIds.has(item.id)) claimedIds.add(item.id);
+  for (const item of branches) if (!keepIds.has(item.id)) claimedIds.add(item.id);
+  const logicalItems = [];
+  for (const row of rowById.values()) {
+    const isAnchor = keepIds.has(row.id);
+    if (!isAnchor && claimedIds.has(row.id)) continue;
+    const identity = logicalIdentityFrom(row.id, row.spaceId, row.title, row.automationId, row.createdAt);
+    if (identity) logicalItems.push(Object.assign({}, row, identity, { anchor: isAnchor }));
+  }
+  for (const cluster of logicalClusters(logicalItems)) {
+    const items = cluster.map((row) => ({
+      lineageId: (lineagesByMemberId.get(row.id) || [''])[0],
+      uid: row.uid,
+      id: row.id,
+      updatedAt: row.updatedAt,
+      anchor: row.anchor === true,
+    }));
+    const clusterFingerprints = items.map((item) => fingerprintFor(item.id));
+    const missing = clusterFingerprints.some((fingerprint) => !fingerprint);
+    const sameContent = !missing && new Set(clusterFingerprints).size === 1;
+    if (!sameContent) {
+      // 第二层冲突只记录、不脱离 lineage：这一层一条也没删，同步记录仍然准确，
+      // 主动 detach 只会白丢同步关系。第一层冲突要脱离，是因为那些成员确实在
+      // lineage 里被判成无法同源。
+      conflicts.push({
+        lineageId: items[0].lineageId,
+        members: items,
+        reason: missing ? 'missing-message-fingerprint' : 'different-message-content',
+      });
+      continue;
+    }
+    if (items.some((item) => item.anchor)) {
+      // 有第一层锚点时不再重选保留项：锚点原样保留，只删同簇里没被第一层裁决过的孤行。
+      for (const item of items) {
+        if (!item.anchor) remove.push(item);
+      }
+      continue;
+    }
+    const canonical = pickCanonical(items, context);
+    if (!canonical) continue;
+    keep.push(canonical);
+    for (const item of items) {
+      if (item.id === canonical.id) continue;
+      remove.push(item);
+    }
+  }
+
+  // 最终裁决：keep 与 remove 必须互斥，detach 由结果统一展开。同一个会话可能挂在
+  // 多条 lineage 上（sharedPoolFingerprintTargets 取的就是并集），detach 按
+  // (lineageId, uid, id) 逐条清理，只发一条会留下失效成员。
+  const keepById = new Map();
+  for (const item of keep) if (!keepById.has(item.id)) keepById.set(item.id, item);
+  const keptIds = new Set(keepById.keys());
+  const removeById = new Map();
+  for (const item of remove) {
+    if (keptIds.has(item.id) || removeById.has(item.id)) continue;
+    removeById.set(item.id, item);
+  }
+  const branchById = new Map();
+  for (const item of branches) {
+    if (keptIds.has(item.id) || branchById.has(item.id)) continue;
+    branchById.set(item.id, item);
+  }
+  const detach = [];
+  const detachedKeys = new Set();
+  for (const item of Array.from(removeById.values()).concat(Array.from(branchById.values()))) {
+    for (const lineageId of (lineagesByMemberId.get(item.id) || [''])) {
+      const key = lineageId + '\u0000' + item.uid + '\u0000' + item.id;
+      if (detachedKeys.has(key)) continue;
+      detachedKeys.add(key);
+      detach.push({ lineageId, uid: item.uid, id: item.id, updatedAt: item.updatedAt });
+    }
+  }
+
+  return {
+    keep: Array.from(keepById.values()),
+    remove: Array.from(removeById.values()),
+    branches: Array.from(branchById.values()),
+    conflicts,
+    detach,
+    lineages: keepById.size,
+  };
+}
+
+const MAX_SESSION_ID_LENGTH = 200;
+
+// 与 daemon 的 isValidSessionId 同口径，但在这里本地实现：本模块要能被单元测试
+// 单独 require，不能反向依赖 daemon（daemon 会拉起整个进程环境）。
+// 判定必须比 daemon 更严或相同，否则会出现「daemon 认为是合法 id、函数拒收」的
+// 候选缺口，plan 会因缺少指纹把整组判成 conflicts。
+function isFingerprintableSessionId(id) {
+  if (typeof id !== 'string' || !id || id.length > MAX_SESSION_ID_LENGTH) return false;
+  if (id === '.' || id === '..' || /[\\/\x00-\x1f\x7f]/.test(id)) return false;
+  if (/^[ .]|[ .]$/.test(id) || /[<>:"|?*]/.test(id)) return false;
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id)) return false;
+  if (/^[A-Za-z]:/.test(id) || path.posix.isAbsolute(id) || path.win32.isAbsolute(id)) return false;
+  return true;
+}
+
+/**
+ * 计算需要读取内容指纹的候选副本集合。
+ *
+ * 这是 planSharedPoolDedupe 候选判定的同源实现：plan 对 candidates.length < 2 的
+ * lineage 直接跳过，所以只有「同一 lineage 里 2 个以上真实存在的成员」才值得读正文。
+ * 之前 daemon 里内联的这段计算与 plan 靠「无指纹 → conflicts」隐式兜底，一旦两边
+ * 口径漂移，多读一份只是变慢，少读一份却会让 plan 失去指纹并误判为冲突。
+ *
+ * config: readAutoCopyConfig() 的返回值，只读 sessions。
+ * rows: [{ id, deleted_at }]，用于剔除数据库里不存在或已删除的会话。
+ *
+ * 返回：
+ *   candidateIds — 需要读快照指纹的会话 id
+ *   membersById  — sessionId -> 该 id 所属全部 lineage 的成员 id 并集。
+ *                  同一 id 出现在多条 lineage 时取并集（而不是后者覆盖前者），
+ *                  否则两条 lineage 的 knownIds 不对称，快照别名找不到文件、
+ *                  指纹为空，plan 会把本可合并的组判成 missing-message-fingerprint。
+ *
+ * branchCopy 成员同样留在候选里：plan 会先把它们移出 candidates 再判定，
+ * 多读一份不会改变判定结果，只是让 daemon 不必重复实现一套 branch 过滤。
+ */
+function sharedPoolFingerprintTargets(config, rows) {
+  const sessions = config && config.sessions && typeof config.sessions === 'object'
+    ? config.sessions : {};
+  const liveIds = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = text(row && row.id);
+    if (!id) continue;
+    if (row.deleted_at !== null && row.deleted_at !== undefined && Number(row.deleted_at) > 0) continue;
+    liveIds.add(id);
+  }
+  const membersById = new Map();
+  for (const lineageId of Object.keys(sessions)) {
+    const lineage = sessions[lineageId];
+    const members = Array.isArray(lineage && lineage.members) ? lineage.members : [];
+    const memberIds = Array.from(new Set(members
+      .map((member) => text(member && member.id))
+      .filter((id) => isFingerprintableSessionId(id) && liveIds.has(id))));
+    if (memberIds.length < 2) continue;
+    for (const id of memberIds) {
+      const existing = membersById.get(id);
+      // 并集而非覆盖：跨 lineage 共享的 id 要能看到所有同源副本，别名才有用。
+      membersById.set(id, existing ? Array.from(new Set(existing.concat(memberIds))) : memberIds.slice());
+    }
+  }
+  // 跨 lineage 的逻辑候选：与 planSharedPoolDedupe 第二层共用 logicalClusters，
+  // 把「同空间 + 同标题 + 同定时任务 + 与簇首相差不超过一分钟」的成组会话也纳入
+  // 指纹读取。少了这一层，第二层永远拿不到指纹，只能把全部组判成无法验证。
+  const logicalItems = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = text(row && row.id);
+    if (!id || !isFingerprintableSessionId(id) || !liveIds.has(id)) continue;
+    const identity = logicalIdentityOf(row);
+    if (identity) logicalItems.push(identity);
+  }
+  for (const cluster of logicalClusters(logicalItems)) {
+    for (const item of cluster) {
+      // 跨 lineage 的副本彼此没有已知文件名别名，空数组即可；已在 lineage 里的
+      // 成员保留原有别名集合，不能被这里覆盖成空。
+      if (!membersById.has(item.id)) membersById.set(item.id, []);
+    }
+  }
+  return { candidateIds: Array.from(membersById.keys()), membersById };
 }
 
 const BACKUP_DIR_NAME = 'shared-pool-backup';
@@ -424,14 +729,14 @@ function removeFileWithRetry(file, attempts = 3) {
 function assertBackupDbUsable(backupDbPath) {
   if (!looksLikeSqlite(backupDbPath)) {
     throw Object.assign(
-      new Error('共享池备份数据库缺少有效 SQLite 文件头，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      new Error('共享池备份数据库缺少有效 SQLite 文件头 已停止恢复以免覆盖现有数据 ' + backupDbPath),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
   const db = openSqliteReadOnly(backupDbPath);
   if (!db) {
     throw Object.assign(
-      new Error('共享池备份数据库无法打开，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      new Error('共享池备份数据库无法打开 已停止恢复以免覆盖现有数据 ' + backupDbPath),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
@@ -446,7 +751,7 @@ function assertBackupDbUsable(backupDbPath) {
   }
   if (verdict.trim().toLowerCase() !== 'ok') {
     throw Object.assign(
-      new Error('共享池备份数据库未通过完整性校验，已停止恢复以免覆盖现有数据：' + (verdict || '未知结果')),
+      new Error('共享池备份数据库未通过完整性校验 已停止恢复以免覆盖现有数据 ' + (verdict || '未知结果')),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
@@ -582,7 +887,7 @@ function restoreRecoveryResult(reason, marker, extra = {}) {
     ? '另一个进程仍在执行恢复'
     : reason === 'db-locked'
       ? '会话库仍被官方客户端占用'
-      : 'undo 快照已不存在，无法判断上次覆盖进行到哪一步';
+      : 'undo 快照已不存在 无法判断上次覆盖进行到哪一步';
   return Object.assign({
     recovered: false,
     blocked: reason === 'in-progress' || reason === 'db-locked',
@@ -590,7 +895,7 @@ function restoreRecoveryResult(reason, marker, extra = {}) {
     undoDir,
     dbFileName: marker ? dbFileNameOf(marker.dbFileName) : '',
     sessionDbPath,
-    message: '上次共享池恢复没有完成（' + detail + '）',
+    message: '上次共享池恢复没有完成 ' + detail,
   }, extra);
 }
 
@@ -623,7 +928,7 @@ function recoverInterruptedRestore(appDataDir) {
   const expectedParent = path.resolve(root);
   if (path.dirname(undoDir) !== expectedParent || !path.basename(undoDir).startsWith(RESTORE_UNDO_PREFIX)) {
     throw Object.assign(
-      new Error('共享池恢复标记中的 undo 目录不合法，已停止自动恢复：' + marker.undoDir),
+      new Error('共享池恢复标记中的 undo 目录不合法 已停止自动恢复 ' + marker.undoDir),
       { code: 'EBADRESTOREMARKER', undoDir }
     );
   }
@@ -632,7 +937,7 @@ function recoverInterruptedRestore(appDataDir) {
   const sessionDbPath = marker.sessionDbPath;
   if (!sessionDbPath) {
     throw Object.assign(
-      new Error('共享池恢复标记缺少目标会话库路径，已停止自动恢复'),
+      new Error('共享池恢复标记缺少目标会话库路径 已停止自动恢复'),
       { code: 'EBADRESTOREMARKER', undoDir }
     );
   }
@@ -650,7 +955,7 @@ function recoverInterruptedRestore(appDataDir) {
     }
     if (!fs.existsSync(undoDb)) {
       throw Object.assign(
-        new Error('共享池恢复标记指向的 undo 快照缺少主库：' + undoDb),
+        new Error('共享池恢复标记指向的 undo 快照缺少主库 ' + undoDb),
         { code: 'EBADRESTOREMARKER', undoDir }
       );
     }
@@ -668,11 +973,11 @@ function recoverInterruptedRestore(appDataDir) {
     invalidateSessionDbReadCache(sessionDbPath);
     fsyncSessionDbFiles(sessionDbPath, RESTORE_SIDECARS.filter((suffix) => suffix !== '-journal'));
     if (!inspectSqliteDb(sessionDbPath).usable) {
-      throw new Error('回滚后的会话库未通过完整性校验：' + sessionDbPath);
+      throw new Error('回滚后的会话库未通过完整性校验 ' + sessionDbPath);
     }
   } catch (error) {
     error.undoDir = undoDir;
-    error.message += '；undo 快照仍保留在 ' + undoDir + '，请勿删除';
+    error.message += ' undo 快照仍保留在 ' + undoDir + ' 请勿删除';
     throw error;
   }
   removeRestoreMarker(root);
@@ -737,7 +1042,7 @@ function backupSharedPoolState(options = {}) {
       walCopied,
       shmOmitted: true,
       consistent: dbSnapshot === 'vacuum-into',
-      note: '始终只保留最新一份备份。恢复请使用 WorkDaddy 面板的「恢复备份」，它会先关闭 WorkBuddy，再用这些文件覆盖回原位置。',
+      note: '始终只保留最新一份备份 恢复请使用 WorkDaddy 面板的恢复备份 它会先关闭 WorkBuddy 再用这些文件覆盖回原位置',
     }, null, 2), { mode: 0o600 });
     const replaced = fs.existsSync(backupDir);
     let oldDir = '';
@@ -748,7 +1053,7 @@ function backupSharedPoolState(options = {}) {
       } catch (error) {
         // 旧备份移不开时绝不能删除：那可能是磁盘上唯一一份可恢复数据。
         throw Object.assign(
-          new Error('无法替换旧备份（' + error.message + '），已保留原备份且未做任何改动'),
+          new Error('无法替换旧备份 ' + error.message + ' 已保留原备份且未做任何改动'),
           { code: 'EBACKUPPRESERVE', oldBackupDir: backupDir }
         );
       }
@@ -761,7 +1066,7 @@ function backupSharedPoolState(options = {}) {
         // Windows 上跨卷 rename 会抛 EXDEV（备份目录可能是指向别的盘的 junction）。
         // tempDir 是我们自己的临时目录，复制后删除是安全的。
         if (!error || error.code !== 'EXDEV') throw error;
-        fs.cpSync(tempDir, backupDir, { recursive: true, errorOnExist: true, force: false });
+        copyTreeSync(tempDir, backupDir);
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     };
@@ -783,7 +1088,7 @@ function backupSharedPoolState(options = {}) {
         // 新备份没落位、旧备份也改不回来时，旧备份仍完整地留在 oldDir，
         // 必须把路径告诉用户，不能静默吞掉这次失败。
         throw Object.assign(
-          new Error('新备份未能落位（' + error.message + '），旧备份已保留在 ' + oldDir),
+          new Error('新备份未能落位 ' + error.message + ' 旧备份已保留在 ' + oldDir),
           { code: 'EBACKUPPRESERVE', oldBackupDir: oldDir }
         );
       }
@@ -812,7 +1117,7 @@ function restoreSharedPoolState(options = {}) {
   // 覆盖：把结构化原因抛给调用方，由接口层原样告诉面板，而不是伪装成库不可读。
   const interrupted = recoverInterruptedRestore(appDataDir);
   if (interrupted && interrupted.blocked) {
-    throw Object.assign(new Error((interrupted.message || '上次共享池恢复没有完成') + '，已停止本次恢复'), {
+    throw Object.assign(new Error((interrupted.message || '上次共享池恢复没有完成') + ' 已停止本次恢复'), {
       code: 'ERESTOREINTERRUPTED',
       reason: interrupted.reason,
       undoDir: interrupted.undoDir || '',
@@ -907,7 +1212,7 @@ function restoreSharedPoolState(options = {}) {
       // 可用的恢复点，绝不能删；路径必须带回给调用方和日志。
       error.undoDir = undoDir;
       error.rollbackFailed = true;
-      error.message += '；回滚也失败，当前库快照已保留在 ' + undoDir + '（' + rollbackError.message + '）';
+      error.message += ' 回滚也失败 当前库快照已保留在 ' + undoDir + ' ' + rollbackError.message;
       error.backupDir = dir;
       throw error;
     }
@@ -925,9 +1230,9 @@ function restoreSharedPoolState(options = {}) {
   const verdict = inspectSqliteDb(sessionDbPath);
   if (!verdict.usable) {
     throw Object.assign(
-      new Error('恢复后的会话库未通过完整性校验（'
+      new Error('恢复后的会话库未通过完整性校验 '
         + (verdict.locked ? '库仍被占用' : '数据损坏')
-        + '），已保留 undo 快照与恢复标记：' + sessionDbPath),
+        + ' 已保留 undo 快照与恢复标记 ' + sessionDbPath),
       {
         code: 'ERESTOREINCOMPLETE',
         sessionDbPath,
@@ -978,6 +1283,9 @@ function mergeRestoredSharedPoolMeta(metaPath, backupMeta, patch = {}) {
   fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, target);
   try { fs.chmodSync(target, 0o600); } catch (_) {}
+  // 这里绕过 writeMeta：恢复成功后必须主动清掉旧自动同步配置，
+  // 否则 mtime:size 指纹不变时 readAutoCopyConfig 会继续返回恢复前的规则。
+  invalidateAutoCopyConfigCache(path.dirname(target));
   return current;
 }
 
@@ -995,8 +1303,13 @@ function spaceGroupKey(projectPath, userId, isWindows) {
 }
 
 module.exports = {
+  LOGICAL_CLUSTER_WINDOW_MS,
+  sessionTitleOf,
+  sessionAutomationIdOf,
   sessionSnapshotFingerprint,
   planSharedPoolDedupe,
+  sharedPoolFingerprintTargets,
+  isFingerprintableSessionId,
   assertBackupDbUsable,
   backupSharedPoolState,
   restoreSharedPoolState,

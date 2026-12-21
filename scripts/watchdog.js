@@ -28,7 +28,7 @@ const UPDATE_ATTEMPT_FILE = path.join(DATA_DIR, 'update', 'apply-attempt.json');
 const { profileLockPort } = require('./ui-port.js');
 const LOCK_PORT = Number(process.env.WBSWITCH_LOCK_PORT) || profileLockPort(PROFILE.id);
 if (!LOCK_PORT) {
-  console.error(`[watchdog] profile ${PROFILE.id} 没有分配锁端口，拒绝启动以避免多实例。`);
+  console.error(`[watchdog] profile ${PROFILE.id} 没有分配锁端口 拒绝启动以避免多实例`);
   process.exit(2);
 }
 
@@ -150,7 +150,7 @@ function reconcileUpdateAttempt() {
     // 与 daemon 一致：回滚等仍处活动阶段时无条件继续等待，不能被宽限提前判失败。
     if (isUpdateAttemptActive(attempt, Date.now())) return attempt;
     if (!updateScriptGraceExpired(attempt, Date.now())) return attempt;
-    const stuck = failUpdateAttempt(attempt, '更新脚本超过截止时间后仍然存活，需手动处理', {
+    const stuck = failUpdateAttempt(attempt, '更新脚本超过截止时间后仍然存活 需手动处理', {
       errorCode: 'script-still-running',
     });
     writeUpdateAttemptReceipt(stuck);
@@ -183,11 +183,11 @@ function startDaemon() {
     // 没跑满 60 秒就退出：撤掉「稳定运行」计时，退避继续向上翻倍。
     clearStableRunTimer();
     if (stopping) {
-      log('daemon 已退出（watchdog 停止中）');
+      log('daemon 已退出 watchdog 停止中');
       return;
     }
     if (reconcileUpdateAttempt()) {
-      log('更新尝试正在运行，watchdog 退出以避免旧版 daemon 抢跑');
+      log('更新尝试正在运行 watchdog 退出以避免旧版 daemon 抢跑');
       removePidFile();
       try { lockServer.close(); } catch (_) {}
       process.exit(0);
@@ -197,7 +197,7 @@ function startDaemon() {
     // 必须区别对待：以前一律重启，导致用户结束一次进程后 3 秒又冒出来。
     const intent = exitIntent.readIntent(DATA_DIR);
     if (!exitIntent.shouldRestart(intent, exitedPid, Date.now())) {
-      log('daemon 已按请求退出 reason=' + intent.reason + '，watchdog 一并停止');
+      log('daemon 已按请求退出 reason=' + intent.reason + ' watchdog 一并停止');
       exitIntent.clearIntent(DATA_DIR);
       removePidFile();
       try { lockServer.close(); } catch (_) {}
@@ -205,7 +205,7 @@ function startDaemon() {
       return;
     }
     const delay = restartDelay;
-    log('daemon 退出 code=' + code + ' signal=' + signal + '，' + delay + 'ms 后重启');
+    log('daemon 退出 code=' + code + ' signal=' + signal + ' ' + delay + 'ms 后重启');
     // 先清掉上一次的重启定时器再排新的，避免多次重启的定时器叠加。
     clearRestartTimer();
     restartTimer = setTimeout(startDaemon, delay);
@@ -220,7 +220,7 @@ function shutdown() {
   // 收尾统一清理：残留的重启/稳定运行定时器不能在退出过程中再拉起 daemon。
   clearRestartTimer();
   clearStableRunTimer();
-  log('watchdog 收到停止信号，结束 daemon');
+  log('watchdog 收到停止信号 结束 daemon');
   if (child) {
     try { child.kill(); } catch (_) {}
   }
@@ -235,7 +235,7 @@ const lockServer = net.createServer();
 lockServer.unref();
 lockServer.once('error', (error) => {
   if (error && error.code === 'EADDRINUSE') {
-    log('当前 profile 的 watchdog 已在运行，本实例退出');
+    log('当前 profile 的 watchdog 已在运行 本实例退出');
     process.exit(0);
   }
   throw error;
@@ -253,11 +253,11 @@ lockServer.listen({ host: '127.0.0.1', port: LOCK_PORT, exclusive: true }, () =>
     // 放回原位，正等待旧版 daemon 通过 /api/status 校验；此时退出会让回滚永远
     // 等不到服务，客户端停在“已关闭且无服务”的状态。
     if (activeAttempt.stage === 'restart' || activeAttempt.stage === 'verify' || activeAttempt.stage === 'rollback') {
-      log('更新已进入 ' + activeAttempt.stage + ' 阶段，watchdog 启动新版 daemon 供脚本校验');
+      log('更新已进入 ' + activeAttempt.stage + ' 阶段 watchdog 启动新版 daemon 供脚本校验');
       startDaemon();
       return;
     }
-    log('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版');
+    log('检测到活动更新尝试 watchdog 退出 等待更新脚本启动新版');
     removePidFile();
     try { lockServer.close(); } catch (_) {}
     process.exit(0);

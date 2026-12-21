@@ -50,7 +50,7 @@ function snapshot(dir) {
     try {
       const stat = fs.lstatSync(file);
       if (!stat.isFile()) throw new Error('个性化设置必须为普通文件');
-      if (stat.size > MAX_FILE_SIZE) throw new Error('个性化设置文件过大，未执行复制');
+      if (stat.size > MAX_FILE_SIZE) throw new Error('个性化设置文件过大 未执行复制');
       result[name] = { text: fs.readFileSync(file, 'utf8'), mode: stat.mode & 0o777 };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
@@ -62,7 +62,7 @@ function stateOf(files) {
     const value = JSON.parse(files['workspace-state.json'].text);
     if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   } catch (_) {}
-  throw new Error('个性化设置状态文件无效，请先手动检查');
+  throw new Error('个性化设置状态文件无效 请先手动检查');
 }
 function fingerprint(files) { return crypto.createHash('sha256').update(JSON.stringify(files)).digest('hex'); }
 function nonempty(files, name) { return !!(files[name] && files[name].text.trim()); }
@@ -146,7 +146,7 @@ function readPersonaSettings(backupRoot) {
     return normalizePersonaSettings(JSON.parse(fs.readFileSync(file, 'utf8')));
   } catch (error) {
     if (error.code === 'ENOENT') return { mode: 'unset', noticeDismissed: false, activeUid: null };
-    throw new Error('个性化设置无法读取，请检查 ' + currentAppName() + ' 的 persona 目录');
+    throw new Error('个性化设置无法读取 请检查 ' + currentAppName() + ' 的 persona 目录');
   }
 }
 function writePersonaSettings(backupRoot, value) {
@@ -189,7 +189,7 @@ function backupPersonaDirectory(backupRoot, label, original) {
 // WorkBuddy can edit the active projection; the switch seam captures it before auth changes.
 function applySharedPersona(options, sourceFiles, settings) {
   const { dataRoot, backupRoot, targetUid } = options;
-  if (!usableSource(sourceFiles)) throw new Error('来源个性化设置尚未完成，请先完成个性化设置');
+  if (!usableSource(sourceFiles)) throw new Error('来源个性化设置尚未完成 请先完成个性化设置');
   const targetDir = personaDir(dataRoot, targetUid);
   const sharedDir = sharedPersonaDir(backupRoot);
   const originalTarget = snapshot(targetDir), originalShared = snapshot(sharedDir);
@@ -207,8 +207,8 @@ function applySharedPersona(options, sourceFiles, settings) {
     (plan.before[name] && plan.before[name].text) !== (plan.after[name] && plan.after[name].text)) }));
   for (const plan of plans) if (plan.names.length) backupPersonaDirectory(backupRoot, plan.label, plan.before);
   // Do not overwrite files WorkBuddy changed during backup creation.
-  if (fingerprint(snapshot(options.sourceDir)) !== fingerprint(sourceFiles)) throw new Error('来源个性化设置已变化，请重试');
-  for (const plan of plans) if (fingerprint(snapshot(plan.dir)) !== fingerprint(plan.before)) throw new Error('个性化设置已变化，请重试');
+  if (fingerprint(snapshot(options.sourceDir)) !== fingerprint(sourceFiles)) throw new Error('来源个性化设置已变化 请重试');
+  for (const plan of plans) if (fingerprint(snapshot(plan.dir)) !== fingerprint(plan.before)) throw new Error('个性化设置已变化 请重试');
   const touched = [];
   let settingsTouched = false;
   function rollback() {
@@ -225,7 +225,7 @@ function applySharedPersona(options, sourceFiles, settings) {
         if (oldSettings === null) fs.rmSync(settingsFile, { force: true });
         else replaceFileWithRetry(settingsFile, oldSettings, 0o600);
       }
-    } catch (_) { throw new Error('共享失败且回滚未完成，请从 ' + currentAppName() + ' 的 persona/backups 目录恢复'); }
+    } catch (_) { throw new Error('共享失败且回滚未完成 请从 ' + currentAppName() + ' 的 persona/backups 目录恢复'); }
   }
   try {
     for (const plan of plans) {
@@ -246,20 +246,20 @@ function applySharedPersona(options, sourceFiles, settings) {
 }
 function configurePersona(options) {
   const settings = readPersonaSettings(options.backupRoot);
-  if (options.mode === 'shared' && scopedAccount(options.accounts, options.currentUid)) throw new Error('企业身份的个性化目录尚未确认，暂不支持共享个性化');
+  if (options.mode === 'shared' && scopedAccount(options.accounts, options.currentUid)) throw new Error('企业身份的个性化目录尚未确认 暂不支持共享个性化');
   if (!['shared', 'independent'].includes(options.mode)) throw new Error('个性化模式无效');
   if (options.mode === 'independent' || (settings.mode === 'shared' && options.mode === 'shared' && !options.sourceUid)) {
     return { settings: writePersonaSettings(options.backupRoot, { ...settings, mode: options.mode, noticeDismissed: true,
       activeUid: options.mode === 'shared' ? settings.activeUid : null }), changed: false };
   }
   if (!options.accounts.some(a => String(a.uid) === options.currentUid)) throw new Error('当前账号不存在');
-  if (!scopedLayout(options.dataRoot)) throw new Error('当前版本尚未启用独立个性化目录，无需开启共享');
+  if (!scopedLayout(options.dataRoot)) throw new Error('当前版本尚未启用独立个性化目录 无需开启共享');
   const source = listPersonaSources(options).find(a => a.uid === options.sourceUid && a.available);
   if (!source) throw new Error('请选择可用的个性化设置来源');
-  if (!options.revision || source.revision !== options.revision) throw new Error('来源个性化设置已变化，请重新选择');
+  if (!options.revision || source.revision !== options.revision) throw new Error('来源个性化设置已变化 请重新选择');
   const sourceDir = source.uid === 'legacy' ? resolveTrustedRoot(options.dataRoot) : personaDir(options.dataRoot, source.uid);
   const files = snapshot(sourceDir);
-  if (fingerprint(files) !== options.revision) throw new Error('来源个性化设置已变化，请重新选择');
+  if (fingerprint(files) !== options.revision) throw new Error('来源个性化设置已变化 请重新选择');
   const next = { mode: 'shared', noticeDismissed: true, activeUid: options.currentUid };
   const result = applySharedPersona({ ...options, sourceDir, targetUid: options.currentUid }, files, next);
   return { settings: next, changed: result.changed };
@@ -272,7 +272,7 @@ function syncSharedPersonaForSwitch(options) {
   const sourceUid = options.sourceUid || settings.activeUid;
   if (scopedAccount(options.accounts, sourceUid) || scopedAccount(options.accounts, options.targetUid)) return { skipped: true };
   if (sourceUid === options.targetUid) return { skipped: true };
-  if (settings.activeUid !== sourceUid) throw new Error('当前账号已变化，请在账号设置中重新选择共享来源');
+  if (settings.activeUid !== sourceUid) throw new Error('当前账号已变化 请在账号设置中重新选择共享来源');
   if (!options.accounts.some(a => String(a.uid) === options.targetUid)) throw new Error('目标账号不存在');
   const sourceDir = personaDir(options.dataRoot, sourceUid);
   const files = snapshot(sourceDir);
@@ -282,7 +282,7 @@ function copyPersona(options) {
   if (options.confirmed !== true) throw new Error('请先确认复制个性化设置');
   const preview = inspectPersona(options);
   if (!preview.eligible) throw new Error('该账号无需修复或没有可用来源');
-  if (!options.revision || preview.revision !== options.revision) throw new Error('目标个性化设置已变化，请重新查看并确认');
+  if (!options.revision || preview.revision !== options.revision) throw new Error('目标个性化设置已变化 请重新查看并确认');
   if (!preview.sources.some(source => source.uid === options.sourceUid)) throw new Error('个性化设置来源无效');
   const target = personaDir(options.dataRoot, options.targetUid);
   const source = options.sourceUid === 'legacy' ? resolveTrustedRoot(options.dataRoot) : personaDir(options.dataRoot, options.sourceUid);
@@ -298,7 +298,7 @@ function copyPersona(options) {
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   for (const name of Object.keys(original)) fs.writeFileSync(path.join(backupDir, name), original[name].text, { mode: 0o600, flag: 'wx' });
   // WorkBuddy is another process: it may finish onboarding while we back up.
-  if (fingerprint(snapshot(target)) !== preview.revision) throw new Error('目标个性化设置已变化，请重新查看并确认');
+  if (fingerprint(snapshot(target)) !== preview.revision) throw new Error('目标个性化设置已变化 请重新查看并确认');
   const existed = fs.existsSync(target);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   const replace = options.replaceFile || replaceFileWithRetry;
@@ -312,7 +312,7 @@ function copyPersona(options) {
         else fs.rmSync(path.join(target, name), { force: true });
       }
       if (!existed) fs.rmdirSync(target);
-    } catch (_) { throw new Error('复制失败且回滚未完成，请从 ' + currentAppName() + ' 的 persona 备份目录恢复'); }
+    } catch (_) { throw new Error('复制失败且回滚未完成 请从 ' + currentAppName() + ' 的 persona 备份目录恢复'); }
     throw error;
   }
   return { status: 'copied', files: Object.keys(writes).length - 1, backupDir };

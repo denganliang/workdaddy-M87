@@ -151,7 +151,7 @@ test('停止后台服务不再出现在关于页，接口本身仍受 token 保�
   const daemon = readSource('daemon.js');
   const publicPaths = daemon.slice(daemon.indexOf('const PUBLIC_API_PATHS'), daemon.indexOf('function isAllowedApiOrigin'));
   assert.ok(!publicPaths.includes('/api/shutdown'), 'shutdown 不能放进公开路径');
-  assert.match(daemon, /更新正在进行中，请等待完成后再停止后台服务/);
+  assert.match(daemon, /更新正在进行中 请等待完成后再停止后台服务/);
   const inject = readSource('inject.js');
   // 后台服务改为客户端退出即自动收尾，关于页不再提供手动停止入口。
   assert.ok(!inject.includes('wbs-service-stop-btn'));

@@ -121,6 +121,19 @@ function requestHeaders(apiHost, accessToken) {
   };
 }
 
+// 401/403 是认证网关拒绝（响应体多为 HTML 登录页），属于身份失效而不是数据坏；
+// 必须先按状态码归类，否则会被报成「接口返回了无法解析的数据」（issue #89）。
+function growthAuthRejected(response) {
+  const error = new Error('登录身份过期');
+  error.expired = true;
+  error.status = response && response.status;
+  return error;
+}
+
+function isAuthRejected(response) {
+  return !!response && (response.status === 401 || response.status === 403);
+}
+
 async function fetchJson(apiHost, accessToken, paths, options) {
   let lastError;
   for (const endpoint of paths) {
@@ -134,6 +147,7 @@ async function fetchJson(apiHost, accessToken, paths, options) {
         headers: requestHeaders(apiHost, accessToken),
       });
       const text = await response.text();
+      if (isAuthRejected(response)) throw growthAuthRejected(response);
       let payload;
       try { payload = JSON.parse(text); }
       catch (_) { throw new Error('成长中心接口返回了无法解析的数据'); }
@@ -142,6 +156,8 @@ async function fetchJson(apiHost, accessToken, paths, options) {
       return payload.data && typeof payload.data === 'object' ? payload.data : {};
     } catch (error) {
       lastError = error && error.name === 'AbortError' ? new Error('成长中心接口请求超时') : error;
+      // 身份失效与路径无关，换下一个候选路径只会重复 401。
+      if (lastError && lastError.expired) throw lastError;
     } finally { clearTimeout(timer); }
   }
   throw lastError || new Error('成长中心接口请求失败');
@@ -168,6 +184,7 @@ async function postGrowthJson(accessToken, endpoint, body, label, options = {}) 
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await response.text();
+    if (isAuthRejected(response)) throw growthAuthRejected(response);
     let payload;
     try { payload = JSON.parse(text); }
     catch (_) { throw new Error(`${label}接口返回了无法解析的数据`); }
@@ -235,6 +252,7 @@ async function acceptGrowthTasks(accessToken, taskCodes, options = {}) {
       body: JSON.stringify({ task_codes: codes }),
     });
     const text = await response.text();
+    if (isAuthRejected(response)) throw growthAuthRejected(response);
     let payload;
     try { payload = JSON.parse(text); }
     catch (_) { throw new Error('成长任务接取接口返回了无法解析的数据'); }
@@ -265,6 +283,7 @@ async function claimBuddyTravelReward(accessToken, options = {}) {
       body: JSON.stringify({}),
     });
     const text = await response.text();
+    if (isAuthRejected(response)) throw growthAuthRejected(response);
     let payload;
     try { payload = JSON.parse(text); }
     catch (_) { throw new Error('Buddy 旅行领奖接口返回了无法解析的数据'); }

@@ -377,7 +377,7 @@ test('写路径 run() 与事务用同一个锁等待预算，写入失败保留�
   );
 });
 
-test('ACL 拒绝（EACCES/EPERM）是确定性失败：不重试、retryable=false、保留 errno', async (t) => {
+test('ACL 拒绝（EACCES/EPERM）是确定性失败 不重试、retryable=false、保留 errno', async (t) => {
   const root = tempRoot(t);
   const dbPath = path.join(root, 'denied.db');
   fs.writeFileSync(dbPath, '');

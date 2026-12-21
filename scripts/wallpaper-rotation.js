@@ -51,7 +51,7 @@ async function scanDirectory(directory) {
   if (typeof directory !== 'string' || !path.isAbsolute(directory) || directory.includes('\0')) throw new Error('请选择有效的壁纸文件夹');
   let real, entries;
   try { real = await fs.promises.realpath(directory); entries = await fs.promises.opendir(real); }
-  catch (_) { throw new Error('壁纸目录不可用，请重新选择文件夹'); }
+  catch (_) { throw new Error('壁纸目录不可用 请重新选择文件夹'); }
   const files = []; let visited = 0; let limited = false;
   for await (const entry of entries) {
     if (entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name)) files.push(entry.name);
@@ -124,7 +124,7 @@ function createWallpaperRotation(options) {
     try {
       const scanned = await scanDirectory(config.directory);
       if (version !== generation || destroyed) return status();
-      if (scanned.directory !== config.directory) throw new Error('壁纸目录不可用，请重新选择文件夹');
+      if (scanned.directory !== config.directory) throw new Error('壁纸目录不可用 请重新选择文件夹');
       if (files.join('\0') !== scanned.files.join('\0')) bag = [];
       files = scanned.files; limited = scanned.limited;
       const attempts = Math.min(files.length, 32); // Bound work when a folder contains corrupt files.
@@ -147,7 +147,7 @@ function createWallpaperRotation(options) {
         config.current = name; error = ''; nextAt = now() + config.intervalMinutes * 60000;
         persist(); return status();
       }
-      throw new Error('未找到可用壁纸，请检查图片格式、大小或更换文件夹');
+      throw new Error('未找到可用壁纸 请检查图片格式 大小或更换文件夹');
     } catch (e) {
       if (version === generation) { error = e.message; nextAt = now() + config.intervalMinutes * 60000; }
       return status();
@@ -265,7 +265,7 @@ function pickWallpaperDirectory(platform = process.platform) {
   return new Promise((resolve, reject) => execFile(executable, args, { encoding: 'utf8', timeout: 120000, maxBuffer: 16384, windowsHide: true }, (error, stdout) => {
     pickerPending = false;
     if (error && (platform === 'darwin' && /-128/.test(error.message) || platform === 'linux' && error.code === 1)) return resolve('');
-    if (error) return reject(new Error('无法打开文件夹选择窗口，请填写目录路径'));
+    if (error) return reject(new Error('无法打开文件夹选择窗口 请填写目录路径'));
     resolve(String(stdout || '').replace(/^\uFEFF/, '').trim());
   }));
 }

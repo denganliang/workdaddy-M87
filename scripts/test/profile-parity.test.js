@@ -39,7 +39,7 @@ test('CodeDaddy 主题与会话浮层必须走 IDE 回落和统一变量', () =>
   assert.match(daemonSource, /ideSend\(entry, 'Runtime\.evaluate', \{ expression: expr/, '主题脚本必须逐窗口执行');
   assert.match(injectSource, /var WBS_BRAND = CAPS\.appName/, '面板品牌必须来自当前 profile');
   assert.match(injectSource, /var WBS_PANEL_TITLE = WBS_BRAND/, '面板标题不能硬编码 WorkDaddy');
-  // [data-wbs-panel-overlay] 在样式里出现 8 次，只匹配选择器锁不住"有没有真的打上"。
+  // [data-wbs-panel-overlay] 在样式里出现 8 次 只匹配选择器锁不住"有没有真的打上"。
   assert.match(injectSource, /node\.setAttribute\('data-wbs-panel-overlay', ''\)/, '挂到面板外的浮层必须经统一入口打标记');
   assert.match(injectSource, /\.wbs-root\{[^}]*color:var\(--wb-color-text-primary/, '面板根节点文字颜色必须跟随主题');
 });
@@ -158,7 +158,7 @@ test('CodeDaddy 迁移只碰会话归属，不伪造 WorkBuddy 的表', () => {
 
 test('CodeDaddy 的宿主滚动条按能力收窄，与 WorkDaddy 视觉一致', () => {
   // WorkBuddy 自己的侧边栏就是 6px 圆角、悬停显色；CodeDaddy 是 VS Code 宿主，
-  // 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条（10px 方角常显）。
+  // 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条 10px 方角常显）。
   // 差异必须登记在 CAPABILITY_MATRIX，由 hostScrollbar 驱动，不能在 inject.js 里判断产品名。
   assert.equal(workbuddy.capabilities.hostScrollbar, 'webkit', 'WorkBuddy 保留原生滚动条策略');
   assert.equal(codebuddy.capabilities.hostScrollbar, 'vscode', 'CodeDaddy 必须声明 VS Code 自绘滚动条');
@@ -269,13 +269,12 @@ test('切号后同时刷新 IDE 与面板页，并复核渲染账号', () => {
 
 test('CodeDaddy 宿主差异必须逐项登记能力矩阵', () => {
   // 未登记差异会被 inject.js 里的身份判断静默实现（死入口、少卡片），
-  // 因此这里把五个差异项的取值锁死，任何一侧调整都必须同时改矩阵与实现。
+  // 因此这里把四个差异项的取值锁死，任何一侧调整都必须同时改矩阵与实现。
   const expectations = {
     sessionFork: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
     sidebarGroups: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
     softwareRendering: { 'workbuddy-cn': false, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
-    clientTempCleanup: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
-    avatarLibrary: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+    glassRobot: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
   };
   for (const [key, values] of Object.entries(expectations)) {
     assert.ok(CAPABILITY_MATRIX.differences[key], `${key} 必须登记在 CAPABILITY_MATRIX.differences`);
@@ -283,6 +282,22 @@ test('CodeDaddy 宿主差异必须逐项登记能力矩阵', () => {
       assert.equal(PROFILES[id].capabilities[key], expected, `${id} 的 ${key} 必须为 ${expected}`);
     }
   }
+  // 图标卡写的是各自的 scripts/<fileBase>.ico 与任务栏 HICON，宿主形态不参与，
+  // 曾经被 avatarLibrary 连坐，CodeDaddy 整卡消失而接口一直可用。
+  assert.equal(CAPABILITY_MATRIX.differences.programIcon, undefined, '图标卡四产品一致，不能登记成差异项');
+  assert.equal(CAPABILITY_MATRIX.shared.programIcon, true, '图标卡能力必须登记在 shared');
+  for (const id of Object.keys(PROFILES)) {
+    assert.equal(PROFILES[id].capabilities.programIcon, true, `${id} 必须支持自定义程序图标`);
+  }
+  // 改名后不能再有旧键：留着会让人以为图标卡还受它控制。
+  assert.equal(CAPABILITY_MATRIX.differences.avatarLibrary, undefined, 'avatarLibrary 已拆成 programIcon 与 glassRobot');
+  // 客户端临时文件四产品同源（Windows 生效），不能再登记成差异项。
+  assert.equal(CAPABILITY_MATRIX.differences.clientTempCleanup, undefined, '客户端临时文件四产品一致，不能登记成差异项');
+  assert.equal(CAPABILITY_MATRIX.shared.clientTempCleanup, true, '客户端临时文件能力必须登记在 shared');
+  for (const id of Object.keys(PROFILES)) {
+    assert.equal(PROFILES[id].capabilities.clientTempCleanup, true, `${id} 必须支持客户端临时文件清理`);
+  }
+
   // robotStyle 四产品同值，必须留在 shared，不能继续谎称是差异。
   assert.equal(CAPABILITY_MATRIX.differences.robotStyle, undefined, 'robotStyle 不能继续登记为差异项');
   assert.equal(CAPABILITY_MATRIX.shared.robotStyle, 'black', 'robotStyle 必须登记在 shared');
@@ -301,8 +316,18 @@ test('会话分支、侧边栏分组与两张设置卡不得按 profile 身份�
   assert.match(injectSource, /CAPS\.sessionFork === false \|\| !sessState\.fork/, '逐消息分支按钮必须由 CAPS.sessionFork 撤除');
   assert.match(injectSource, /if \(CAPS\.sidebarGroups !== false\) \{/, '侧边栏分组必须由 CAPS.sidebarGroups 决定');
   assert.match(injectSource, /CAPS\.softwareRendering === true/, '软件渲染卡必须由 CAPS.softwareRendering 决定');
-  assert.match(injectSource, /CAPS\.clientTempCleanup !== false/, '客户端临时文件卡必须由 CAPS.clientTempCleanup 决定');
-  assert.match(injectSource, /typeof CAPS\.avatarLibrary === 'boolean'/, '头像库与毛玻璃选项必须由 CAPS.avatarLibrary 决定');
+  assert.match(daemonSource, /process\.platform !== 'win32' \|\| PROFILE\.customTarget \|\| !PROFILE\.capabilities \|\| !PROFILE\.capabilities\.clientTempCleanup/,
+    '临时文件清理路由必须由 caps.clientTempCleanup 决定');
+  assert.match(daemonSource, /if \(!PROFILE\.capabilities\.clientTempCleanup\) \{/,
+    '临时文件统计接口必须由 caps.clientTempCleanup 决定');
+  assert.match(injectSource, /var tempSupported = temp\.supported !== false;/,
+    '前端按后端返回的 supported（读 caps.clientTempCleanup）决定是否展示临时文件');
+  assert.match(injectSource, /data\.supported === false/,
+    '前端管理弹窗按后端 supported 隐藏临时文件行的清理入口');
+  assert.doesNotMatch(injectSource, /wbs-client-temp-card/, '旧客户端临时文件卡已并入存储占用卡管理弹窗');
+  assert.match(injectSource, /var hasProgramIcon = CAPS\.programIcon !== false/, '图标卡必须由 CAPS.programIcon 决定');
+  assert.match(injectSource, /var hasGlassRobot = CAPS\.glassRobot !== false/, '毛玻璃机器人选项必须由 CAPS.glassRobot 决定');
+  assert.doesNotMatch(injectSource, /CAPS\.avatarLibrary/, '旧的 avatarLibrary 能力项必须彻底移除');
 
   const forkAt = daemonSource.indexOf('/api/sessions/fork');
   assert.ok(forkAt > 0, '找不到 /api/sessions/fork 路由');

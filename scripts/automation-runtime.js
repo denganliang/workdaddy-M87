@@ -159,9 +159,9 @@ function probeCodeBuddySessionReceipt(expectedReceipt) {
 // 这是可重试的过渡态，不能当成失败：否则一次瞬时读空就会让整个多账号任务中断。
 function receiptState(receipt, snapshot) {
   if (!snapshot) return { ok: false, reason: 'pending' };
-  if (snapshot.conversationId !== receipt.conversationId) return { ok: false, reason: 'conversation-changed', message: '目标会话不再可见，已停止等待' };
+  if (snapshot.conversationId !== receipt.conversationId) return { ok: false, reason: 'conversation-changed', message: '目标会话不再可见 已停止等待' };
   const snapshotRequestId = snapshot.requestId || snapshot.assistantRequestId || '';
-  if (snapshot.userMessageId !== receipt.userMessageId && snapshotRequestId !== receipt.requestId) return { ok: false, reason: 'other-request', message: '会话已有其他请求，已停止等待' };
+  if (snapshot.userMessageId !== receipt.userMessageId && snapshotRequestId !== receipt.requestId) return { ok: false, reason: 'other-request', message: '会话已有其他请求 已停止等待' };
   if (snapshot.error || snapshot.cancelled) return { ok: false, reason: 'failed', message: '会话回复失败或已取消' };
   if (receipt.requestId && snapshot.assistantRequestId && snapshot.assistantRequestId !== receipt.requestId) return { ok: false, reason: 'pending' };
   return { ok: !!snapshot.assistantId && snapshot.assistantId !== receipt.baselineAssistantId && snapshot.complete && !snapshot.busy, reason: 'pending' };

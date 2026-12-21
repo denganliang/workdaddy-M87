@@ -30,19 +30,24 @@ function buildThemePaneSource() {
 }
 
 // 能力取自 profiles.js 矩阵：WorkDaddy（workbuddy-cn）与 CodeDaddy（codebuddy-cn）。
-// 断言必须由能力项驱动，不能再用 nativeComposer 三元把「CodeDaddy 没有头像卡」
-// 这种未登记差异固化下来；头像库是否出现只由 avatarLibrary 决定。
+// 断言必须由能力项驱动，不能再用 nativeComposer 三元把「CodeDaddy 没有这张卡」
+// 这种未登记差异固化下来。图标卡（程序与任务栏图标）四产品一致，走 programIcon；
+// 只有毛玻璃机器人外观是登记差异，走 glassRobot。
 const WORKBUDDY_CAPS = {
   nativeComposer: false,
+  themeTakeover: true,
   videoWallpaper: true,
   hostScrollbar: 'webkit',
-  avatarLibrary: true,
+  programIcon: true,
+  glassRobot: true,
 };
 const CODEDADDY_CAPS = {
   nativeComposer: true,
+  themeTakeover: false,
   videoWallpaper: false,
   hostScrollbar: 'vscode',
-  avatarLibrary: false,
+  programIcon: true,
+  glassRobot: false,
 };
 
 function renderThemePane(caps) {
@@ -76,19 +81,22 @@ test('低负载模式在 WorkDaddy 与 CodeDaddy 都必须渲染出来', () => {
     assert.match(html, /id="wbs-lite-mode"/, `${label} 缺少低负载开关`);
     assert.match(html, /id="wbs-lite-help"/, `${label} 缺少低负载说明`);
     // 四个产品共用同一句说明，且标题右侧不再挂提示小字。
-    assert.match(html, /关闭毛玻璃，动画与视频壁纸，后台轮询降低频率/, `${label} 低负载文案必须与其他产品一致`);
+    assert.match(html, /关闭毛玻璃 动画与视频壁纸 后台轮询降低频率/, `${label} 低负载文案必须与其他产品一致`);
     assert.doesNotMatch(html, /多会话并行或内存紧张时开启/, `${label} 不应再出现旧的提示小字`);
   }
 });
 
-test('头像与壁纸由 avatarLibrary / videoWallpaper 能力决定，CodeDaddy 不渲染接管主题', () => {
+test('图标卡四产品一致，壁纸与接管主题按能力分叉', () => {
   const workbuddy = renderThemePane(WORKBUDDY_CAPS);
   assert.match(workbuddy, /wbs-avatar-card/);
   assert.match(workbuddy, /id="wbs-theme-takeover"/);
   assert.match(workbuddy, /id="wbs-wallpaper-card"/);
 
   const codebuddy = renderThemePane(CODEDADDY_CAPS);
-  assert.doesNotMatch(codebuddy, /wbs-avatar-card/, 'CodeDaddy 使用宿主头像，不能出现 WorkDaddy 头像卡');
+  // 图标卡写的是 CodeDaddy 自己的 scripts/<fileBase>.ico 与任务栏图标，必须有。
+  assert.match(codebuddy, /wbs-avatar-card/, 'CodeDaddy 必须有自己的图标卡');
+  assert.match(codebuddy, /id="wbs-avatar-upload"/, 'CodeDaddy 图标卡必须能添加图标');
+  assert.match(codebuddy, /id="wbs-avatar-edit"/, 'CodeDaddy 图标卡必须能编辑图标');
   assert.doesNotMatch(codebuddy, /id="wbs-theme-takeover"/, 'CodeDaddy 必须跟随宿主主题，不能出现接管开关');
   assert.doesNotMatch(codebuddy, /id="wbs-wallpaper-card"/, 'CodeDaddy 不提供 WorkDaddy 壁纸');
   assert.doesNotMatch(codebuddy, /id="wbs-text-shadow-card"/, '文字阴影依赖壁纸，CodeDaddy 不提供');
@@ -98,13 +106,34 @@ test('头像与壁纸由 avatarLibrary / videoWallpaper 能力决定，CodeDaddy
   assert.match(workbuddy, /wbs-fab-settings/);
 });
 
-test('头像卡只由 avatarLibrary 决定，不跟随 nativeComposer', () => {
-  // 曾经头像卡被塞进 `codeBuddyTheme ? '' : ...` 的三元分支，CodeDaddy 静默丢卡，
-  // 而矩阵里没有对应能力项。现在必须只看 avatarLibrary。
-  const withLibrary = renderThemePane({ ...CODEDADDY_CAPS, avatarLibrary: true });
-  assert.match(withLibrary, /wbs-avatar-card/, 'avatarLibrary=true 必须渲染头像卡，与是否有原生输入框无关');
-  const withoutLibrary = renderThemePane({ ...WORKBUDDY_CAPS, avatarLibrary: false });
-  assert.doesNotMatch(withoutLibrary, /wbs-avatar-card/, 'avatarLibrary=false 不能渲染头像卡');
+test('图标卡只由 programIcon 决定，毛玻璃只由 glassRobot 决定', () => {
+  // 曾经两张卡共用一个 avatarLibrary 能力项，CodeDaddy 的图标卡被一起关掉，
+  // 而后端 /api/avatar-icon 一直可用——表现为「新功能没同步到 CodeDaddy」。
+  const withIcon = renderThemePane({ ...CODEDADDY_CAPS, programIcon: true });
+  assert.match(withIcon, /wbs-avatar-card/, 'programIcon=true 必须渲染图标卡，与是否有原生输入框无关');
+  const withoutIcon = renderThemePane({ ...WORKBUDDY_CAPS, programIcon: false });
+  assert.doesNotMatch(withoutIcon, /wbs-avatar-card/, 'programIcon=false 不能渲染图标卡');
+  // 关掉图标卡不能顺手把毛玻璃机器人选项也带走。
+  const noIconWithGlass = renderThemePane({ ...WORKBUDDY_CAPS, programIcon: false, glassRobot: true });
+  assert.match(noIconWithGlass, /value="glass"/, '毛玻璃选项只看 glassRobot');
+  const noGlass = renderThemePane({ ...WORKBUDDY_CAPS, programIcon: true, glassRobot: false });
+  assert.doesNotMatch(noGlass, /value="glass"/, 'glassRobot=false 不能出现毛玻璃选项');
+  assert.match(noGlass, /wbs-avatar-card/, '毛玻璃缺席不影响图标卡');
+});
+
+test('用矩阵里的真实能力渲染，四产品都必须有图标卡', () => {
+  // 上面几组是手写能力样本，这里直接吃 profiles.js 的真实取值，
+  // 防止「矩阵改了、样本没改」让 CodeDaddy 再次静默丢卡。
+  const { PROFILES } = require('../profiles.js');
+  for (const id of ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl']) {
+    const caps = { ...PROFILES[id].capabilities, appName: PROFILES[id].appName };
+    const html = renderThemePane(caps);
+    assert.match(html, /wbs-avatar-card/, `${id} 必须有图标卡`);
+    assert.match(html, /id="wbs-avatar-upload"/, `${id} 图标卡必须能添加图标`);
+    assert.equal(/value="glass"/.test(html), PROFILES[id].capabilities.glassRobot, `${id} 的毛玻璃选项必须与 glassRobot 一致`);
+    assert.equal(/id="wbs-wallpaper-card"/.test(html), PROFILES[id].capabilities.videoWallpaper, `${id} 的壁纸卡必须与 videoWallpaper 一致`);
+    assert.equal(/id="wbs-theme-takeover"/.test(html), PROFILES[id].capabilities.themeTakeover, `${id} 的接管主题必须与 themeTakeover 一致`);
+  }
 });
 
 test('主题页拼接必须保留分块变量，避免共用卡片再次被三元分支吞掉', () => {
@@ -114,17 +143,18 @@ test('主题页拼接必须保留分块变量，避免共用卡片再次被三�
   assert.match(source, /var themeCard =/, '主题卡要独立成块');
   assert.match(source, /var wallpaperCard =/, '壁纸卡要独立成块');
   assert.match(source, /var usageCard =/, '会话用量卡要独立成块');
+  assert.match(source, /var messageUsageCard =/, '会话指标卡要独立成块');
   assert.match(source, /var panelCard =/, '面板外观卡要独立成块');
   assert.match(source, /var liteCard =/, '低负载卡要独立成块');
   assert.match(
     source,
-    /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ usageCard \+ panelCard \+ liteCard;/,
-    '最终拼接必须无条件包含 usageCard / panelCard / liteCard'
+    /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ usageCard \+ messageUsageCard \+ panelCard \+ liteCard;/,
+    '最终拼接必须无条件包含 usageCard / messageUsageCard / panelCard / liteCard'
   );
 });
 
 test('四个产品共用同一套 Tab，入口不按产品能力隐藏', () => {
-  const tabs = ['account', 'theme', 'sessions', 'models', 'enhance', 'automations', 'pc', 'about'];
+  const tabs = ['account', 'theme', 'sessions', 'enhance', 'automations', 'pc', 'about'];
   const first = injectSource.indexOf('data-tab="account"');
   const last = injectSource.indexOf('data-tab="about"');
   assert.ok(first !== -1 && last > first, '找不到 Tab 定义');
@@ -137,7 +167,6 @@ test('四个产品共用同一套 Tab，入口不按产品能力隐藏', () => {
   const panes = {
     theme: ['themePane', 'buildThemePane'],
     sessions: ['sessionsPane', 'buildSessionsPane'],
-    models: ['modelsPane', 'buildModelsPane'],
     enhance: ['enhancePane', 'buildEnhancePane'],
     automations: ['automationPane', 'buildAutomationPane'],
     pc: ['pcPane', 'buildPcPane'],

@@ -7,7 +7,7 @@ const { inflateRawSync } = require('node:zlib');
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 512; // Allows Finder metadata alongside at most 200 tasks.
-const fail = () => { throw new Error('ZIP 文件损坏、加密或格式不支持'); };
+const fail = () => { throw new Error('ZIP 文件损坏 加密或格式不支持'); };
 const crcTable = Array.from({ length: 256 }, (_, n) => {
   for (let bit = 0; bit < 8; bit++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
   return n >>> 0;

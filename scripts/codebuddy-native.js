@@ -240,6 +240,7 @@ async function readSessionBusItems() {
       deletedAt: row.deleted_at == null ? undefined : Number(row.deleted_at),
       archivedAt: row.archived_at == null ? undefined : Number(row.archived_at),
       pinnedAt: row.pinned_at == null ? undefined : Number(row.pinned_at),
+      pinned: row.pinned == null ? 0 : Number(row.pinned) ? 1 : 0,
       isPlayground: row.is_playground ? 1 : 0,
       revision: row.revision == null ? undefined : Number(row.revision),
       type: row.type || undefined,
@@ -406,6 +407,7 @@ async function applySessionBusUpdate(catalog, id, before, after) {
   const FIELDS = {
     title: 'title', customTitle: 'custom_title', status: 'status',
     deletedAt: 'deleted_at', archivedAt: 'archived_at', pinnedAt: 'pinned_at',
+    pinned: 'pinned',
   };
   const base = before && typeof before === 'object' ? before : {};
   const next = after && typeof after === 'object' ? after : {};

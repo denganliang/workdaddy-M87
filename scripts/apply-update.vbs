@@ -1,25 +1,48 @@
 Option Explicit
 
-' WorkDaddy 自动更新中介脚本（Windows）。
+' WorkDaddy Windows auto-update broker script.
 '
-' 为什么需要它：
-'   Node 在 Windows 上 spawn 的子进程会被放进 Job Object，父进程（daemon）退出时 job 关闭，
-'   子进程会被 KILL_ON_JOB_CLOSE 连带杀死；而 detached:true 虽能解耦，但 PowerShell 5.1 / cmd.exe
-'   是 console 程序，在 detached（无控制台）环境下宿主初始化会静默退出、-File 脚本根本不执行。
-'   wscript.exe 是 GUI 子系统进程（不依赖控制台），其 WScript.Shell.Run 通过 ShellExecute 创建
-'   完全独立的进程树，父进程死活都不影响更新脚本继续执行。这就是 Windows 上唯一可靠的
-'   "父进程退出后子进程仍继续" 通道。
+' Why this file exists:
+'   Child processes spawned by Node on Windows are placed in a Job Object; when the
+'   parent (daemon) exits the job closes and children are killed with KILL_ON_JOB_CLOSE.
+'   detached:true decouples them, but PowerShell 5.1 / cmd.exe are console programs and
+'   silently exit during host initialization in a detached (no console) environment, so
+'   the -File script never runs. wscript.exe is a GUI-subsystem process (no console
+'   dependency); its WScript.Shell.Run uses ShellExecute to create a fully independent
+'   process tree, so the update script keeps running regardless of the parent.
 '
-' 【ShellExecute 的坑】sh.Run 的命令行第一个 token 必须是"可解析的可执行文件"：
-'   带双引号包裹的完整路径（"C:\...\powershell.exe"）或裸名（powershell.exe）才可靠——
-'   实测"完整路径不带引号"(V2) 与"引号路径"(V1) 都可能静默失败；裸名 100% 可靠。
-'   因此这里固定写死 powershell.exe 裸名（System32 恒在 PATH），后续所有参数一律加双引号。
+' IMPORTANT: keep this file pure ASCII and CRLF terminated.
+'   WSH parses .vbs files using the system ANSI code page (CP936 on Chinese Windows).
+'   UTF-8 non-ASCII comments can pair a trailing byte with the following CR/LF and
+'   swallow line breaks, merging code into comments and causing a VBScript compile
+'   error ("Expected statement") before the update can start. Non-ASCII text must be
+'   built with ChrW() instead of raw UTF-8 bytes.
 '
-' 用法（由 daemon.js applyUpdate() 调用）：
+' ShellExecute caveat: the first token of sh.Run's command line must be a resolvable
+'   executable: a quoted full path or a bare name (powershell.exe) is reliable.
+'   Therefore this script hard-codes the bare name powershell.exe (System32 is always
+'   on PATH) and quotes every following argument.
+'
+' Usage (called by daemon.js applyUpdate()):
 '   wscript.exe //nologo apply-update.vbs <apply-update.ps1> -SrcPackage <package> -AppDir <dir> -Port <port> -LogPath <log> -AttemptId <id> [-DeadlineAt <iso>]
 
 Dim shell, i, cmd, argText, hasBadArgument
+
+' Keep the whole global script protected: an unhandled WSH runtime error shows a
+' Windows Script Host dialog on the desktop and leaves no trace in apply.log.
+On Error Resume Next
 Set shell = CreateObject("WScript.Shell")
+If Err.Number <> 0 Then
+  FailAndQuit Err.Number, "WScript.Shell initialization failed: " & Err.Description
+End If
+Err.Clear
+
+Sub FailAndQuit(errNumber, description)
+  On Error Resume Next
+  WriteSpawnFailureReceipt errNumber, description
+  Err.Clear
+  WScript.Quit 1
+End Sub
 
 Function FindArgument(name)
   Dim index, found
@@ -43,10 +66,12 @@ Function JsonEscape(value)
   JsonEscape = text
 End Function
 
-' 【参数转义】daemon 传进来的包路径、安装目录、日志路径都可能含空格，理论上也可能含双引号。
-' CommandLineToArgvW 的规则是「引号内双写引号表示一个引号字符」，所以一律先双写引号再整体
-' 加引号，路径含空格/引号时不会破坏命令结构。CR/LF/TAB 无法在单行命令行里安全表达，会被
-' powershell.exe 拆成多个参数（即参数注入），遇到就直接拒绝执行并写失败回执。
+' Argument escaping: package paths, install directories and log paths may contain
+' spaces and theoretically double quotes. CommandLineToArgvW treats a doubled quote
+' inside a quoted argument as one quote, so every argument is quoted with inner quotes
+' doubled. CR/LF/TAB cannot be represented safely on a single command line and would
+' be split into multiple arguments by powershell.exe (argument injection); reject them
+' immediately and write a failure receipt.
 Function HasControlChar(value)
   Dim text
   text = CStr(value)
@@ -64,41 +89,93 @@ Function IsoLocal(value)
     "T" & Right("0" & Hour(value), 2) & ":" & Right("0" & Minute(value), 2) & ":" & Right("0" & Second(value), 2)
 End Function
 
+' Write and append UTF-8 without BOM using binary streams: ADODB UTF-8 text
+' streams emit a BOM, and mixing BOM/no-BOM appends makes readers misdecode the
+' log. If ADODB is unavailable, fall back to a plain FSO write so the receipt
+' is still emitted instead of raising a runtime dialog.
 Sub AppendUtf8(path, text)
-  Dim fso, stream, exists
+  Dim fso, exists, outStream, binStream, textStream, fallbackText
+  On Error Resume Next
   Set fso = CreateObject("Scripting.FileSystemObject")
   exists = fso.FileExists(path)
-  Set stream = CreateObject("ADODB.Stream")
-  stream.Type = 2
-  stream.Charset = "utf-8"
+  Set outStream = CreateObject("ADODB.Stream")
+  outStream.Type = 1
+  outStream.Open
   If exists Then
-    stream.Open
-    stream.LoadFromFile path
-    stream.Position = stream.Size
-  Else
-    stream.Open
+    Set binStream = CreateObject("ADODB.Stream")
+    binStream.Type = 1
+    binStream.Open
+    binStream.LoadFromFile path
+    If binStream.Size > 0 Then
+      binStream.Position = 0
+      binStream.CopyTo outStream
+    End If
+    binStream.Close
   End If
-  stream.WriteText text, 1
-  stream.SaveToFile path, 2
-  stream.Close
+  Set textStream = CreateObject("ADODB.Stream")
+  textStream.Type = 2
+  textStream.Charset = "utf-8"
+  textStream.Open
+  textStream.WriteText text
+  textStream.Position = 0
+  textStream.Type = 1
+  If textStream.Size >= 3 Then
+    textStream.Position = 3
+  Else
+    textStream.Position = textStream.Size
+  End If
+  textStream.CopyTo outStream
+  textStream.Close
+  outStream.SaveToFile path, 2
+  If Err.Number <> 0 Then
+    Err.Clear
+    Set fallbackText = fso.OpenTextFile(path, 8, True)
+    fallbackText.Write text
+    fallbackText.Close
+  End If
+  outStream.Close
+  Err.Clear
 End Sub
 
 Sub WriteUtf8(path, text)
-  Dim stream
+  Dim stream, binStream, fso, fallbackText
+  On Error Resume Next
   Set stream = CreateObject("ADODB.Stream")
   stream.Type = 2
   stream.Charset = "utf-8"
   stream.Open
-  stream.WriteText text, 1
-  stream.SaveToFile path, 2
+  stream.WriteText text
+  stream.Position = 0
+  stream.Type = 1
+  If stream.Size >= 3 Then
+    Set binStream = CreateObject("ADODB.Stream")
+    binStream.Type = 1
+    binStream.Open
+    stream.Position = 3
+    stream.CopyTo binStream
+    binStream.SaveToFile path, 2
+    binStream.Close
+  Else
+    stream.SaveToFile path, 2
+  End If
   stream.Close
+  If Err.Number <> 0 Then
+    Err.Clear
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set fallbackText = fso.CreateTextFile(path, True)
+    fallbackText.Write text
+    fallbackText.Close
+  End If
+  Err.Clear
 End Sub
 
 Sub WriteSpawnFailureReceipt(errNumber, description)
   Dim fso, logPath, receiptPath, attemptId, deadlineAt, startedAt, json, line
+  On Error Resume Next
   Set fso = CreateObject("Scripting.FileSystemObject")
+  If Err.Number <> 0 Then Exit Sub
   logPath = FindArgument("-LogPath")
-  If logPath = "" Then logPath = fso.BuildPath(shell.ExpandEnvironmentStrings("%TEMP%"), "workdaddy-apply-spawn-error.log")
+  If logPath = "" Then logPath = fso.BuildPath(fso.GetSpecialFolder(2).Path, "workdaddy-apply-spawn-error.log")
   attemptId = FindArgument("-AttemptId")
   If attemptId = "" Then attemptId = "unknown"
   deadlineAt = FindArgument("-DeadlineAt")
@@ -111,11 +188,13 @@ Sub WriteSpawnFailureReceipt(errNumber, description)
     """progressKnown"":false,""progress"":null,""rollbackSucceeded"":true,""finishedAt"":""" & startedAt & """}"
   line = "[apply] " & startedAt & " FAILED attempt=" & attemptId & " stage=precheck error=" & description & vbCrLf & _
     "[apply] " & startedAt & " ATTEMPT " & json & vbCrLf
-  On Error Resume Next
+  Err.Clear
   AppendUtf8 logPath, line
-  receiptPath = fso.BuildPath(fso.GetParentFolderName(logPath), "apply-attempt.json")
-  WriteUtf8 receiptPath, json & vbCrLf
-  On Error GoTo 0
+  If Err.Number = 0 Then
+    receiptPath = fso.BuildPath(fso.GetParentFolderName(logPath), "apply-attempt.json")
+    WriteUtf8 receiptPath, json & vbCrLf
+  End If
+  Err.Clear
 End Sub
 
 ' ShellExecute can return 0 even when PowerShell was started successfully.
@@ -134,13 +213,17 @@ Function ReadAllText(path)
   stream.LoadFromFile path
   text = stream.ReadText
   stream.Close
-  On Error GoTo 0
   ReadAllText = text
 End Function
 
 Function WaitForScriptStart(attemptId, timeoutMs)
   Dim fso, logPath, receiptPath, waited, text
+  On Error Resume Next
   Set fso = CreateObject("Scripting.FileSystemObject")
+  If Err.Number <> 0 Then
+    WaitForScriptStart = False
+    Exit Function
+  End If
   logPath = FindArgument("-LogPath")
   If logPath = "" Then
     WaitForScriptStart = False
@@ -163,6 +246,12 @@ Function WaitForScriptStart(attemptId, timeoutMs)
   WaitForScriptStart = False
 End Function
 
+' Chinese message built with ChrW() to keep this source file ASCII-only:
+' "Update launch arguments contain control characters such as CR/LF/TAB; refused."
+Function ControlCharMessage()
+  ControlCharMessage = ChrW(&H66F4) & ChrW(&H65B0) & ChrW(&H542F) & ChrW(&H52A8) & ChrW(&H53C2) & ChrW(&H6570) & ChrW(&H5305) & ChrW(&H542B) & ChrW(&H6362) & ChrW(&H884C) & ChrW(&H6216) & ChrW(&H5236) & ChrW(&H8868) & ChrW(&H7B26) & ChrW(&H7B49) & ChrW(&H63A7) & ChrW(&H5236) & ChrW(&H5B57) & ChrW(&H7B26) & ChrW(&HFF0C) & ChrW(&H5DF2) & ChrW(&H62D2) & ChrW(&H7EDD) & ChrW(&H6267) & ChrW(&H884C)
+End Function
+
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
 hasBadArgument = False
 For i = 0 To WScript.Arguments.Count - 1
@@ -175,31 +264,30 @@ For i = 0 To WScript.Arguments.Count - 1
 Next
 If WScript.Arguments.Count = 0 Then WScript.Quit 1
 If hasBadArgument Then
-  WriteSpawnFailureReceipt 0, "更新启动参数包含换行或制表符等控制字符，已拒绝执行"
+  WriteSpawnFailureReceipt 0, ControlCharMessage()
   WScript.Quit 1
 End If
 
-' 切走工作目录：daemon 以 <AppDir>\scripts 为 cwd 启动 wscript，子进程继承这个 cwd
-' 会让安装目录一直「正在使用中」，便携版 Move-Item 直接失败（报目录被占用）。
-On Error Resume Next
+' Change away from the install directory: daemon starts wscript with
+' <AppDir>\scripts as cwd, and children inherit it, keeping the install directory
+' "in use" and making portable Move-Item fail with directory busy.
+Err.Clear
 shell.CurrentDirectory = shell.ExpandEnvironmentStrings("%TEMP%")
-On Error GoTo 0
+Err.Clear
 
-' 0 = 隐藏窗口；False = 不等待（本脚本立即退出，powershell 继续在独立进程树中执行）
-On Error Resume Next
+' 0 = hidden window; False = do not wait (this script exits immediately and
+' powershell continues in an independent process tree).
 Dim rc, errNum, errDesc
 rc = shell.Run(cmd, 0, False)
 errNum = Err.Number
 errDesc = Err.Description
-On Error GoTo 0
 If errNum <> 0 Then
-  WriteSpawnFailureReceipt errNum, errDesc
-  WScript.Quit 1
+  FailAndQuit errNum, errDesc
 End If
+Err.Clear
 ' rc=0 is not always a failure: confirm from the installing receipt instead.
 If rc = 0 Then
   If Not WaitForScriptStart(FindArgument("-AttemptId"), 30000) Then
-    WriteSpawnFailureReceipt 0, "ShellExecute did not return a valid PowerShell process id and the script did not start within 30 seconds"
-    WScript.Quit 1
+    FailAndQuit 0, "ShellExecute did not return a valid PowerShell process id and the script did not start within 30 seconds"
   End If
 End If

@@ -83,9 +83,10 @@ test('宿主外观镜像覆盖 CodeBuddy 的 workbench 标记', () => {
   assert.match(injectSource, /wbsHostMirror\.external = true/);
   // 主题真的翻转时才重新接管，避免 maximized 之类的 class 抖动抢回控制权。
   assert.match(injectSource, /wbsHostMirror\.hostDark !== info\.dark/);
-  // 注入即执行，且 workbench 晚到时补一次。
+  // 注入即执行，且 workbench 晚到时补一次；重复注入必须先拆掉上一轮监听。
   assert.match(injectSource, /\n  wbsObserveHostAppearance\(\);/);
-  assert.match(injectSource, /if \(!wbsHostWorkbench\(\)\) setTimeout\(wbsObserveHostAppearance, 800\);/);
+  assert.match(injectSource, /if \(!wbsHostWorkbench\(\)\) window\.__wbsHostAppearanceTimer = setTimeout\(wbsObserveHostAppearance, 800\);/);
+  assert.match(injectSource, /window\.__wbsHostAppearanceHandles = handles/, '观察器/媒体查询句柄必须登记，供下次注入拆除');
 });
 
 test('面板主题判定复用同一套宿主探测', () => {
@@ -107,7 +108,7 @@ function fakeConversationsCatalog(row) {
     db: {
       all: async (sql) => {
         if (/PRAGMA table_info/.test(sql)) {
-          return ['id', 'user_id', 'title', 'custom_title', 'status', 'deleted_at', 'archived_at', 'pinned_at', 'revision', 'updated_by']
+          return ['id', 'user_id', 'title', 'custom_title', 'status', 'deleted_at', 'archived_at', 'pinned_at', 'pinned', 'revision', 'updated_by']
             .map((name) => ({ name }));
         }
         if (/SELECT \* FROM conversations WHERE id/.test(sql)) return [{ ...current }];
@@ -153,6 +154,33 @@ test('同账号会话更新真正落盘：恢复回收站与改名不再静默�
     { conversationId: 'abc', userId: 'u1', title: '新标题', status: 'Pending' });
   assert.equal(repeated, false);
   assert.equal(catalog.runs.length, 1);
+});
+
+test('CodeDaddy 置顶与取消置顶经官方 catalog 落盘并回读校验', async () => {
+  const { applySessionBusUpdate } = require('../codebuddy-native.js');
+  const catalog = fakeConversationsCatalog({
+    id: 'abc', user_id: 'u1', title: '会话', status: 'Done', pinned: 0, pinned_at: null,
+    revision: 2, updated_by: 'user',
+  });
+  const service = { _accountGeneration: 1, invalidations: 0, broadcastCatalogInvalidation() { this.invalidations++; } };
+  const pinned = await applySessionBusUpdate.call(service, catalog, 'abc',
+    { conversationId: 'abc', userId: 'u1', pinned: 0 },
+    { conversationId: 'abc', userId: 'u1', pinned: 1, pinnedAt: 1700000000000 });
+  assert.equal(pinned, true);
+  assert.equal(catalog.current.pinned, 1);
+  assert.equal(catalog.current.pinned_at, 1700000000000);
+  assert.equal(catalog.current.revision, 3);
+  const unpinned = await applySessionBusUpdate.call(service, catalog, 'abc',
+    { conversationId: 'abc', userId: 'u1', pinned: 1, pinnedAt: 1700000000000 },
+    { conversationId: 'abc', userId: 'u1', pinned: 0 });
+  assert.equal(unpinned, true);
+  assert.equal(catalog.current.pinned, 0);
+  assert.equal(catalog.current.pinned_at, null);
+  assert.equal(service.invalidations, 2);
+  const repeated = await applySessionBusUpdate.call(service, catalog, 'abc',
+    { conversationId: 'abc', userId: 'u1', pinned: 0 },
+    { conversationId: 'abc', userId: 'u1', pinned: 0 });
+  assert.equal(repeated, false, '置顶状态未变化不能重复写入');
 });
 
 test('会话提交数不等于变更数时由会话存储拒绝假成功', () => {

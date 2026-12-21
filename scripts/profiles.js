@@ -109,6 +109,9 @@ const PROFILES = {
     dataRoot: path.join(home, '.codebuddy'),
     authFile: path.join(sharedDataDir(), 'profiles', 'codebuddy-cn', 'native-current.info'),
     sessionDb: path.join(appSupport, 'CodeBuddy CN', 'codebuddy-sessions.vscdb'),
+    // CodeBuddy 把官方定时任务放在单独的用户数据目录里（automations/automations.db），
+    // 会话库里没有 automations 表；同步与「会话任务列表」必须读这一份。
+    automationsDb: path.join(appSupport, 'CodeBuddy CN', 'automations', 'automations.db'),
     // CodeBuddy 的自定义模型配置由 Electron 主进程写入用户目录；
     // User/globalStorage/state.vscdb 只保存 VS Code 状态，不是模型配置。
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
@@ -124,6 +127,7 @@ const PROFILES = {
     dataRoot: path.join(home, '.codebuddy'),
     authFile: path.join(sharedDataDir(), 'profiles', 'codebuddy-intl', 'native-current.info'),
     sessionDb: path.join(appSupport, 'CodeBuddy', 'codebuddy-sessions.vscdb'),
+    automationsDb: path.join(appSupport, 'CodeBuddy', 'automations', 'automations.db'),
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.ai',
     targetHints: ['codebuddy'],
@@ -144,97 +148,121 @@ const CAPABILITY_MATRIX = {
     // 悬浮机器人外观曾登记为差异项，但四个产品取值完全相同（黑色），
     // 差异表里放一个 overrides 为空、reason 却描述宿主差异的项只会误导读者。
     robotStyle: 'black',
+    // 图标卡（自定义程序与任务栏图标）四个产品一致：写入各自的 scripts/<fileBase>.ico、
+    // 改快捷方式图标、按进程路径 SendMessage(WM_SETICON)，宿主形态不参与。
+    // 曾经和毛玻璃机器人共用 avatarLibrary，导致 CodeDaddy 整卡消失、后端接口却一直可用。
+    programIcon: true,
+    // 客户端临时文件清理四产品同源：Windows 启动时都把 TEMP/TMP 指到
+    // <dataDir>/client-tmp/<profile.id>，面板与后台接口按同一目录统计和续清。
+    clientTempCleanup: true,
   },
   differences: {
     apiTransport: {
       defaultValue: 'fetch',
       overrides: { 'codebuddy-cn': 'cdp', 'codebuddy-intl': 'cdp' },
-      reason: 'WorkBuddy 使用面板同源请求；CodeBuddy IDE 必须经 CDP 桥接调用本地服务。',
+      reason: 'WorkBuddy 使用面板同源请求 CodeBuddy IDE 必须经 CDP 桥接调用本地服务',
     },
     sharedPoolStartupAlign: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 会话归属存放在本地数据库，可在启动时无损对齐；CodeBuddy 需移动会话目录，只允许在账号切换的受控流程中执行。',
+      reason: 'WorkDaddy 会话归属存放在本地数据库 可在启动时无损对齐 CodeBuddy 需移动会话目录 只允许在账号切换的受控流程中执行',
     },
     nativeComposer: {
       defaultValue: false,
       overrides: { 'codebuddy-cn': true, 'codebuddy-intl': true },
-      reason: 'CodeBuddy 是 IDE，提示词必须进入原生输入框；WorkDaddy 使用面板草稿。',
+      reason: 'CodeBuddy 是 IDE 提示词必须进入原生输入框 WorkDaddy 使用面板草稿',
     },
     themeTakeover: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 可接管自身面板外观；CodeBuddy 必须跟随 IDE 宿主主题。',
+      reason: 'WorkDaddy 可接管自身面板外观 CodeBuddy 必须跟随 IDE 宿主主题',
     },
     videoWallpaper: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 的主题接管自带壁纸与视频壁纸；CodeDaddy 跟随 IDE 宿主主题，没有壁纸层，壁纸设置项不能出现。低负载模式的行为与文案四产品一致，不随该能力分叉。',
+      reason: 'WorkDaddy 的主题接管自带壁纸与视频壁纸 CodeDaddy 跟随 IDE 宿主主题 没有壁纸层 壁纸设置项不能出现 低负载模式的行为与文案四产品一致 不随该能力分叉',
     },
     panelAppearance: {
       defaultValue: 'theme',
       overrides: { 'codebuddy-cn': 'native', 'codebuddy-intl': 'native' },
-      reason: 'CodeBuddy 面板颜色由原生宿主决定；WorkDaddy 面板跟随当前主题。',
+      reason: 'CodeBuddy 面板颜色由原生宿主决定 WorkDaddy 面板跟随当前主题',
     },
     hostScrollbar: {
       defaultValue: 'webkit',
       overrides: { 'codebuddy-cn': 'vscode', 'codebuddy-intl': 'vscode' },
-      reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色；CodeBuddy 是 VS Code 宿主，侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条，必须单独收窄、圆角化并改为悬停显示，否则和 WorkDaddy 视觉不一致。',
+      reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色 CodeBuddy 是 VS Code 宿主 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条 必须单独收窄 圆角化并改为悬停显示 否则和 WorkDaddy 视觉不一致',
     },
     checkin: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
+      reason: '两个国际版官方未提供签到活动 不能伪造签到入口或成功状态',
     },
     modelRateLimitSource: {
       defaultValue: 'renderer',
       overrides: { 'codebuddy-cn': 'ide-log', 'codebuddy-intl': 'ide-log' },
-      reason: 'WorkBuddy 的聊天在 renderer 内，限速可以直接从会话 controller 读取；CodeBuddy 的聊天是 IDE 的 vscode-webview，注入页（workbench）发现不到 controller，只能读宿主扩展写在 dataRoot/logs 里的 429 日志。两种来源都写同一张模型限流表，面板展示与刷新行为完全一致。',
+      reason: 'WorkBuddy 的聊天在 renderer 内 限速可以直接从会话 controller 读取 CodeBuddy 的聊天是 IDE 的 vscode-webview 注入页 workbench 发现不到 controller 只能读宿主扩展写在 dataRoot/logs 里的 429 日志 两种来源都写同一张模型限流表 面板展示与刷新行为完全一致',
     },
     growthDaily: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供每日成长任务，国内版保留该能力。',
+      reason: '两个国际版官方未提供每日成长任务 国内版保留该能力',
+    },
+    officialWebsite: {
+      defaultValue: 'https://www.workbuddy.cn',
+      overrides: { 'workbuddy-ai': 'https://www.workbuddy.ai', 'codebuddy-intl': 'https://www.codebuddy.ai' },
+      reason: '官网 成长中心外链必须跟随产品区域 CodeBuddy CN 的成长中心路由只在 WorkBuddy 站点实现 因此国内两条产品线共用默认值',
     },
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '内置自动化模板只在国产版安装；国际版没有对应官方签到与成长服务，安装后只会反复失败。',
+      reason: '内置自动化模板只在国产版安装 国际版没有对应官方签到与成长服务 安装后只会反复失败',
     },
     poolDbName: {
       defaultValue: 'workbuddy.db',
       overrides: { 'codebuddy-cn': 'codebuddy.db', 'codebuddy-intl': 'codebuddy.db' },
-      reason: '共享池备份必须使用各客户端真实的会话数据库文件名。',
+      reason: '共享池备份必须使用各客户端真实的会话数据库文件名',
     },
     poolDedupe: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkBuddy 共享池支持去重；CodeBuddy 当前仅支持归属迁移，不执行去重。',
+      reason: 'WorkBuddy 共享池支持去重 CodeBuddy 当前仅支持归属迁移 不执行去重',
     },
     sessionFork: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'CodeDaddy 宿主（CodeBuddy 5.13 起）自带原生 Fork（分支对话），自建分支入口与宿主重复；且自建实现只操作 WorkBuddy 会话库，CodeDaddy 无法落地。WorkDaddy 保留自建分支。',
+      reason: 'CodeDaddy 宿主 CodeBuddy 5.13 起 自带原生 Fork 分支对话 自建分支入口与宿主重复 且自建实现只操作 WorkBuddy 会话库 CodeDaddy 无法落地 WorkDaddy 保留自建分支',
     },
     sidebarGroups: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表；CodeBuddy 的会话目录不含该表结构，接口与面板入口一并隐藏。',
+      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表 CodeBuddy 的会话目录不含该表结构 接口与面板入口一并隐藏',
     },
     softwareRendering: {
       defaultValue: false,
       overrides: { 'workbuddy-ai': true },
-      reason: '软件渲染（闪屏兼容）开关只对 WorkDaddy AI 在 Windows 生效；国内 WorkBuddy 与 CodeDaddy 宿主不提供该启动参数。',
+      reason: '软件渲染 闪屏兼容 开关只对 WorkDaddy AI 在 Windows 生效 国内 WorkBuddy 与 CodeDaddy 宿主不提供该启动参数',
     },
-    clientTempCleanup: {
+    hideEmptyDraftSessions: {
+      defaultValue: false,
+      overrides: { 'codebuddy-cn': true, 'codebuddy-intl': true },
+      reason: 'CodeDaddy 每次新开对话都会在临时目录留一条 Pending 记录 标题为空且正文 0 字节 官方 Agents 页不把它当会话 WorkBuddy 不产生这类草稿 会话列表保持原样',
+    },
+    // 只描述「毛玻璃」这一种悬浮机器人外观。图标卡走 shared.programIcon，
+    // 不再被这项能力连坐关掉。
+    glassRobot: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: '客户端临时文件清理只针对 WorkBuddy 的数据目录布局；CodeDaddy 是 IDE，临时文件由宿主自身管理，面板不提供清理卡。',
+      reason: '毛玻璃机器人外观需要面板自绘的半透明层与背景图透出 CodeDaddy 面板跟随 IDE 宿主外观 不提供该选项',
     },
-    avatarLibrary: {
+    automationRecycleBin: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: '头像库与毛玻璃机器人选项依赖 WorkDaddy 自绘面板；CodeDaddy 走 IDE 原生输入框与原生外观，没有对应落点。',
+      reason: 'WorkBuddy 会话表有 deleted_at 回收站 自动化保留策略先软删再满 7 天永久删除 CodeDaddy 没有可用的回收站与同步排除记录 保留策略只能直接删除并跳过回收站账本',
+    },
+    automationWorkspaceTarget: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: 'WorkBuddy 新建任务页有分组选择器 可为自动化会话绑定 cwd/workspace CodeDaddy 的新建任务页没有工作区分组选择器 只能落到宿主默认目录 传入 cwd/workspace 必须在校验阶段拒绝',
     },
   },
 };
@@ -288,9 +316,9 @@ function productFileBaseFor(profileId) {
 // macOS 壳只覆盖运行时文件；Windows 暂存复制同一 scripts 树。
 // 新增运行时模块必须进入此清单，避免某个平台继续携带旧壳代码。
 const BUILD_RUNTIME_FILES = [
-  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js',
-  'shared-session-pool.js', 'shared-pool-journal.js', 'ownership-migration.js', 'search-request.js',
-  'session-search.js', 'account-identity.js', 'session-copy-error.js',
+  'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
+  'shared-session-pool.js', 'shared-pool-journal.js', 'shared-pool-row-restore.js', 'ownership-migration.js', 'search-request.js',
+  'session-search.js', 'transcript-file-index.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
   'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
@@ -298,19 +326,22 @@ const BUILD_RUNTIME_FILES = [
   'automation-model.js', 'automation-packages.js', 'automation-compatibility.js',
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',
   'automation-zip.js', 'automation.js', 'automation-account-sync.js',
-  'official-automation-sync.js', 'automation-picker.js', 'token-refresh.js',
+  'automation-session-retention.js', 'automation-failure.js',
+  'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js',
   'session-db.js', 'session-fork.js', 'session-sync.js', 'session-hash-worker.js',
-  'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js',
-  'third-party-models.js', 'secure-transfer.js', 'session-transfer.js',
+  'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js', 'session-ops.js',
+  'session-delete-cleanup.js', 'session-db-snapshot.js',
+  'secure-transfer.js', 'session-transfer.js',
   'windows-process-boundary.js', 'windows-installer-launch.js',
   'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'daddy-ui.css',
   'theme-patches.js', 'theme-text-shadow.js', 'wallpaper-rotation.js',
-  'wallpaper-video.js', 'rotation-plan.js', 'theme-vars.js', 'credit-segments.js',
+  'wallpaper-video.js', 'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
-  'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
+  'credit-usage-store.js', 'token-stats.js', 'growth-active.js',
+  'session-owner-ledger.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
   'codebuddy-launch-workspace.js',
-  'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
+  'client-temp.js', 'storage-usage.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
   'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',

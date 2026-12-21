@@ -14,10 +14,19 @@ function currentAppName(profileId) {
   return profile.appName;
 }
 
+// Electron 版的真实进程是同目录的 <产品>-app.exe（WorkBuddy.exe 只是启动桩，
+// 不持有窗口也不响应 CDP）。这份家族名单决定“哪些可执行文件允许进入退出/重启/
+// 切号等破坏性路径”，必须覆盖 profiles.js binaryNames 里的全部实体进程名。
+// 漏掉 -app 变体时 filterVerifiedWindowsProcesses 会抛
+// "Expected executable is not a WorkBuddy-family binary"，而 safeClientRunning()
+// 会把它吞成 null，于是「一键恢复」只能回 409「无法确认客户端进程状态」。
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
+  'codebuddy cn.exe',
 ]);
 
 function detectWindowsPrivilege(run = spawnSync) {
@@ -264,6 +273,17 @@ function cimProcessRecordError(row, error) {
   };
 }
 
+// CIM/WMI 的 ObjectNotFound 在中文 Windows 上只有「找不到」四个字，既没有 HRESULT
+// 也没有 not found。进程在枚举途中退出时 GetOwner 回的就是这句，必须认成「已消失」，
+// 否则退出客户端、恢复共享池备份会被判成「进程状态无法确认」而永久失败关闭。
+// 只看整句结尾：Resolve-Path 的「找不到路径 '…'。」是另一类错误，仍要按失败处理。
+function isCimObjectMissingText(message) {
+  const text = String(message || '').trim();
+  if (!text) return false;
+  if (/(0x80041002|ObjectNotFound|not found)/i.test(text)) return true;
+  return /(?:^|[\s:：])(找不到|未找到)$/.test(text);
+}
+
 function parseCimProcessResultDetailed(result, options = {}) {
   const failed = (code, message) => createProcessEnumeration({
     processes: [], skipped: 0, errors: [{ code, message }], complete: false,
@@ -274,7 +294,7 @@ function parseCimProcessResultDetailed(result, options = {}) {
   }
   if (result.status !== 0) {
     const detail = String(result.stderr || '').trim();
-    if (options.allowTransientNotFound && /(0x80041002|ObjectNotFound|not found)/i.test(detail)) {
+    if (options.allowTransientNotFound && isCimObjectMissingText(detail)) {
       // 明确确认对象不存在：这是完整的空结果，而不是读取失败。
       return createProcessEnumeration({ processes: [], skipped: 0, errors: [], complete: true });
     }
@@ -297,9 +317,14 @@ function parseCimProcessResultDetailed(result, options = {}) {
       const detail = row.WorkDaddyProcessError;
       const pid = Number.isSafeInteger(detail.ProcessId) && detail.ProcessId > 0 ? detail.ProcessId : null;
       const name = typeof detail.Name === 'string' && detail.Name.trim() ? detail.Name.trim() : '';
+      const message = String(detail.Message || '进程记录无法验证');
+      // 进程在枚举途中退出时 GetOwner 只会回「找不到」。旧版 helper 不认识中文
+      // not found，会把它当成「无法验证的行」，让退出客户端和恢复备份永久失败关闭。
+      // 这里只放过「对象已不存在」这一种文本，其余不可读行仍然失败关闭。
+      if (options.allowTransientNotFound && isCimObjectMissingText(message)) continue;
       errors.push({
         code: String(detail.Code || 'unreadable-process'),
-        message: String(detail.Message || '进程记录无法验证'),
+        message,
         ...(pid ? { pid } : {}),
         ...(name ? { name } : {}),
       });
@@ -341,6 +366,134 @@ function resolveWindowsExecutable(value, realpath = fs.realpathSync.native) {
 function sameWindowsPath(a, b) {
   return path.win32.normalize(String(a)).replace(/[\\/]+$/, '').toLowerCase() ===
     path.win32.normalize(String(b)).replace(/[\\/]+$/, '').toLowerCase();
+}
+
+// 官方安装版的进程布局：启动桩 WorkBuddy.exe 在安装根，真正持有窗口与 CDP 的
+// WorkBuddy-app.exe 在 <安装根>\versions\<版本>\ 下。两者属于「同一次安装」，
+// 但不能用 sameWindowsPath 判等——那是严格等值比较，另有数据目录/脚本路径等用途。
+// 这里只放宽“同一安装”的判断：两个目录相等，或一方是另一方的子目录。
+// 必须按目录分隔符判断前缀，WorkBuddy 与 WorkBuddyX 这类同名前缀不算同一次安装。
+function sameWindowsInstallPath(dirA, dirB) {
+  const left = path.win32.normalize(String(dirA)).replace(/[\\/]+$/, '').toLowerCase();
+  const right = path.win32.normalize(String(dirB)).replace(/[\\/]+$/, '').toLowerCase();
+  if (!left || !right) return false;
+  if (left === right) return true;
+  return left.startsWith(right + '\\') || right.startsWith(left + '\\');
+}
+
+function sameWindowsInstall(binaryA, binaryB) {
+  return sameWindowsInstallPath(
+    path.win32.dirname(path.win32.normalize(String(binaryA))),
+    path.win32.dirname(path.win32.normalize(String(binaryB)))
+  );
+}
+
+// 官方安装包（clientType=official）在 workbuddy-target.json 里记录的只是「客户端装在
+// 哪里」，不承担数据目录边界：客户端自更新、换盘重装、或从旧版本留下来的记录都会让
+// 这条路径与实际运行的安装不再相关。这时只能按实际运行的那一次安装继续——否则切换
+// 账号、重新登录、检查更新会永久停在「正从另一安装目录运行」，用户没有任何出路。
+// 企业版/自定义目标不能这样放宽：它的 dataRoot/authFile 指向另一套登录数据，认错目录
+// 会把别人的登录文件写坏，必须失败关闭。
+function selectProfileBinary(options = {}) {
+  const runningBinary = String(options.runningBinary || '');
+  const configuredBinary = String(options.configuredBinary || '');
+  const official = options.configuredClientType === 'official';
+  const recorded = options.configuredRecorded === true;
+  // 记录存在但路径已不可验证：客户端换盘重装后旧路径被删是常态，位置记录不能
+  // 因此堵死账号操作；仍按数据边界处理的自定义目标必须继续失败关闭。
+  if (recorded && !configuredBinary) {
+    if (official && runningBinary) return { binary: runningBinary, source: 'running-install', stale: true };
+    throw new Error('workbuddy-target.json 指定的路径不是可验证的当前 profile 主程序；登录信息未修改');
+  }
+  if (!configuredBinary) {
+    return { binary: runningBinary, source: runningBinary ? 'running-install' : '', stale: false };
+  }
+  if (!runningBinary) return { binary: configuredBinary, source: 'configured-install', stale: false };
+  if (sameWindowsInstall(runningBinary, configuredBinary)) {
+    // 同一次安装：继续用记录值，它通常指向安装根的启动桩，重启与更新都靠它。
+    return { binary: configuredBinary, source: 'configured-install', stale: false };
+  }
+  if (official) return { binary: runningBinary, source: 'running-install', stale: true };
+  throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
+}
+
+// 官方安装版的目录布局：启动桩在安装根，实体进程在 <安装根>\versions\<版本>\ 下。
+// 入口解析与产品归属判定必须共用同一套根目录推导，避免两处对 versions 层级各认一遍。
+// 返回值按「安装根优先」排列：版本目录只在安装根里找不到启动桩时才有意义。
+function installRootsOf(binary) {
+  const target = String(binary || '').trim();
+  if (!target) return [];
+  const pathApi = path.win32;
+  const dir = pathApi.dirname(pathApi.normalize(target));
+  const parent = pathApi.dirname(dir);
+  return pathApi.basename(parent).toLowerCase() === 'versions' ? [pathApi.dirname(parent), dir] : [dir];
+}
+
+// 官方安装版把启动桩放在安装根、实体进程放在 <安装根>\versions\<版本>\ 下。
+// 重新拉起客户端必须用安装根的启动桩：它负责版本选择与后续更新，直接拿版本目录里的
+// 实体进程当入口会让更新链路失配。找不到启动桩时退回运行中的那一份。
+function officialInstallEntry(binary, processNames = [], exists = fs.existsSync) {
+  const target = String(binary || '').trim();
+  if (!target) return '';
+  const pathApi = path.win32;
+  const roots = installRootsOf(target);
+  const names = Array.from(new Set(Array.from(processNames instanceof Set ? processNames : (processNames || []))
+    .map((name) => String(name || '').trim()).filter(Boolean)));
+  for (const root of roots) {
+    // 启动桩优先：实体进程的 -app 变体只在没有启动桩的便携布局里才当入口。
+    const ordered = names.slice().sort((a, b) => Number(/-app\.exe$/i.test(a)) - Number(/-app\.exe$/i.test(b)));
+    for (const name of ordered) {
+      const candidate = pathApi.join(root, name);
+      try { if (exists(candidate)) return candidate; } catch (_) {}
+    }
+  }
+  return target;
+}
+
+// 四产品可能同时装在同一台机器上，进程名并不唯一：国际版预览包会复用国内版的
+// WorkBuddy-app.exe。只按名字枚举会把另一产品的实体进程认成本产品的运行安装，
+// 随后的路径自愈还会把本产品的 workbuddy-target.json 改写成另一产品的目录。
+// 归属判据只用「安装根里有没有对方独占的启动桩」这一条确凿证据：只在拿到对方
+// 证据、且没有本产品证据时才丢弃候选，缺少启动桩的便携布局不受影响。
+function profileExclusiveBinaryNames(profileId, profiles) {
+  const map = profiles && typeof profiles === 'object' ? profiles : {};
+  const own = map[profileId];
+  if (!own || !Array.isArray(own.binaryNames)) return [];
+  const others = new Set();
+  for (const [id, profile] of Object.entries(map)) {
+    if (id === profileId || !profile) continue;
+    for (const name of profile.binaryNames || []) others.add(String(name).toLowerCase());
+  }
+  const seen = new Set();
+  const result = [];
+  for (const name of own.binaryNames) {
+    const key = String(name || '').toLowerCase();
+    if (!key || others.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    result.push(String(name));
+  }
+  return result;
+}
+
+function isForeignProductInstall(binary, options = {}) {
+  const profileId = String(options.profileId || '');
+  const profiles = options.profiles || {};
+  if (!profileId) return false;
+  const roots = installRootsOf(binary);
+  if (!roots.length) return false;
+  const own = profileExclusiveBinaryNames(profileId, profiles);
+  const foreign = [];
+  for (const id of Object.keys(profiles)) {
+    if (id === profileId) continue;
+    foreign.push(...profileExclusiveBinaryNames(id, profiles));
+  }
+  if (!foreign.length) return false;
+  const exists = typeof options.exists === 'function' ? options.exists : fs.existsSync;
+  const root = roots[0];
+  const present = (names) => names.some((name) => {
+    try { return exists(path.win32.join(root, name)); } catch (_) { return false; }
+  });
+  return present(foreign) && !present(own);
 }
 
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
@@ -412,7 +565,9 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    // 官方安装版的实体进程在 <安装根>\versions\<版本>\ 下，expectedDir 可能只是
+    // 安装根：必须按“同一次安装（父子目录）”判断，严格等值会把合法进程全部排除。
+    if (!sameWindowsInstallPath(path.win32.dirname(executable), expectedDir)) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -423,7 +578,13 @@ function selectVerifiedProcessPids(expectedBinary, processes, realpath = fs.real
     .map((process) => process.ProcessId);
 }
 
-function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native) {
+function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native, options = {}) {
+  // 第三个位置参数沿用解析器；需要传选项时可直接用对象代替它。
+  if (realpath && typeof realpath === 'object') {
+    options = realpath;
+    realpath = fs.realpathSync.native;
+  }
+  const acceptBinary = typeof options.acceptBinary === 'function' ? options.acceptBinary : null;
   const names = profileNames instanceof Set ? profileNames : new Set(profileNames || []);
   const binaries = new Map();
   for (const item of Array.isArray(processes) ? processes : []) {
@@ -438,9 +599,23 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
+    // 同名进程可能属于另一产品的安装，必须在进入「多个安装目录」判定之前排除，
+    // 否则单个产品的稳定运行也会被当成两台安装。
+    if (acceptBinary && !acceptBinary(executable)) continue;
     binaries.set(executable.toLowerCase(), executable);
   }
-  if (binaries.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
+  if (binaries.size > 1) {
+    // 官方安装版会同时跑安装根的启动桩与 versions/<版本>/ 下的实体进程：这是
+    // 同一次安装，不能判成「多个安装目录」。只有目录层级无关（两台安装）才拒绝。
+    const candidates = Array.from(binaries.values());
+    const sameInstall = candidates.every((candidate) => sameWindowsInstall(candidate, candidates[0]));
+    if (!sameInstall) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
+    // 同一次安装内选安装层最浅的那个（启动桩），与 workbuddy-target.json /
+    // 快捷方式指向的入口保持一致。
+    const depth = (value) => path.win32.dirname(value).split(/[\\/]+/).filter(Boolean).length;
+    candidates.sort((a, b) => depth(a) - depth(b));
+    return candidates[0];
+  }
   return binaries.size ? Array.from(binaries.values())[0] : null;
 }
 
@@ -610,6 +785,11 @@ module.exports = {
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   nativeLauncherFileName,
+  installRootsOf,
+  isForeignProductInstall,
+  isCimObjectMissingText,
+  profileExclusiveBinaryNames,
+  officialInstallEntry,
   resolveNativeLauncher,
   assertStandardWindowsPrivilege,
   currentAppName,
@@ -625,6 +805,9 @@ module.exports = {
   processEnumerationFromList,
   resolveWindowsExecutable,
   sameWindowsPath,
+  sameWindowsInstall,
+  sameWindowsInstallPath,
+  selectProfileBinary,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,

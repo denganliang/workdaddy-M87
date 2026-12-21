@@ -342,7 +342,7 @@ test('非 CDP 未知失败回退选择且只显示通用错误', async () => {
   assert.equal(harness.state().themePendingThemeId, null);
   assert.equal(harness.state().themeStatus, 'error');
   assert.equal(harness.toasts.length, 1);
-  assert.match(harness.toasts[0].message, /主题应用失败，请重试/);
+  assert.match(harness.toasts[0].message, /主题应用失败 请重试/);
   assert.doesNotMatch(harness.toasts[0].message, /secret|internal|path\.js/);
 });
 

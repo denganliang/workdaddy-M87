@@ -9,6 +9,7 @@ const { StringDecoder } = require('node:string_decoder');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { WINDOWS_TRANSIENT_CODES } = require('./atomic-file-write.js');
+const { buildTranscriptFileIndex } = require('./transcript-file-index.js');
 const identityKeys = new Set(['sessionId', 'conversationId', 'ownerConversationId', 'session_id', 'conversation_id']);
 const SKIP_LOCAL_DIR = /^workspace\/sessions\/[^/]+\/(?:modify_backup|\.modify_backup_meta)$/;
 const SYNC_BACKUP_DIR = /^sync-[A-Za-z0-9_-]+$/;
@@ -179,7 +180,7 @@ function safePath(root, relative) {
   let target = root;
   for (const part of parts) {
     target = path.join(target, part);
-    try { if (fs.lstatSync(target).isSymbolicLink()) throw Error('会话文件包含符号链接，未同步'); }
+    try { if (fs.lstatSync(target).isSymbolicLink()) throw Error('会话文件包含符号链接 未同步'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return target;
@@ -193,7 +194,7 @@ async function safePathAsync(root, relative) {
     target = path.join(target, part);
     try {
       const info = await fs.promises.lstat(target);
-      if (info.isSymbolicLink()) throw Error('会话文件包含符号链接，未同步');
+      if (info.isSymbolicLink()) throw Error('会话文件包含符号链接 未同步');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return target;
@@ -235,11 +236,9 @@ async function readSessionSizes(root, ids) {
     for (const entry of await fs.promises.readdir(file)) total += await visit(path.join(file, entry), relative + '/' + entry);
     return total;
   }
-  let projects;
-  try {
-    const info = await base('projects');
-    projects = info ? (await fs.promises.readdir(path.join(root, 'projects'), { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name) : [];
-  } catch (_) { return new Map(ids.map(id => [id, null])); }
+  let transcriptIndex;
+  try { transcriptIndex = await buildTranscriptFileIndex(root); }
+  catch (_) { return new Map(ids.map(id => [id, null])); }
   const queue = Array.from(new Set(ids));
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
@@ -248,7 +247,12 @@ async function readSessionSizes(root, ids) {
       try {
         if (typeof id !== 'string' || !id || /[/\\\x00]/.test(id) || id === '.' || id === '..') throw Error('invalid id');
         let total = 0;
-        const paths = projects.flatMap(project => ['projects/' + project + '/' + id + '.jsonl', 'projects/' + project + '/' + id]);
+        const paths = (transcriptIndex.get(id) || []).map(file => path.relative(root, file).split(path.sep).join('/'));
+        // projects/<工作区>/<id> 是同一会话的附件目录，索引只给出真实存在的目录。
+        const dirsById = transcriptIndex.directories;
+        for (const dir of (dirsById && dirsById.get(id)) || []) {
+          paths.push(path.relative(root, dir).split(path.sep).join('/'));
+        }
         paths.push('workspace/sessions/' + id, 'tasks/' + id, 'file-history/' + id, 'artifact-index/' + id + '.json');
         for (const relative of paths) {
           const parent = await base(path.dirname(relative));
@@ -276,13 +280,13 @@ function aliasesEqual(left, right) {
 // lazily (only files actually copied/backed up are read). Transcript records
 // and the artifact index hash depend on the alias set, so those are reused
 // only when computed for the same aliases.
-function readSnapshot(root, id, aliases = [], cache = null) {
+function readSnapshot(root, id, aliases = [], cache = null, options = {}) {
   if (!id || /[/\\\x00]/.test(id) || id === '.' || id === '..') throw Error('无效的会话标识');
   // The configured WorkBuddy data root may itself be a Windows junction. Trust
   // only that configured boundary; safePathFast/safePath still reject links at
   // every managed child component below the resolved root.
   root = fs.realpathSync(path.resolve(root));
-  if (fs.lstatSync(root).isSymbolicLink()) throw Error('会话目录包含符号链接，未同步');
+  if (fs.lstatSync(root).isSymbolicLink()) throw Error('会话目录包含符号链接 未同步');
   const knownIds = Array.from(new Set([id, ...aliases]));
   const files = new Map();
   let total = 0;
@@ -311,8 +315,8 @@ function readSnapshot(root, id, aliases = [], cache = null) {
         if (loaded) return loaded;
         const file = safePath(root, entry.relative);
         let now;
-        try { now = fs.statSync(file); } catch (_) { throw Error('会话文件正在变化，请稍后重试'); }
-        if (now.size !== entry.size || now.mtimeMs !== entry.mtimeMs || now.ctimeMs !== entry.ctimeMs) throw Error('会话文件正在变化，请稍后重试');
+        try { now = fs.statSync(file); } catch (_) { throw Error('会话文件正在变化 请稍后重试'); }
+        if (now.size !== entry.size || now.mtimeMs !== entry.mtimeMs || now.ctimeMs !== entry.ctimeMs) throw Error('会话文件正在变化 请稍后重试');
         loaded = fs.readFileSync(file);
         return loaded;
       },
@@ -354,7 +358,7 @@ function readSnapshot(root, id, aliases = [], cache = null) {
     }
     const bytes = fs.readFileSync(file);
     const after = fs.statSync(file);
-    if (stat.size !== bytes.length || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) throw Error('会话文件正在变化，请稍后重试');
+    if (stat.size !== bytes.length || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) throw Error('会话文件正在变化 请稍后重试');
     files.set(logical, {
       relative, bytes, hash: digest(bytes), mode: stat.mode & 0o777, mtimeMs: stat.mtimeMs,
       size: after.size, ctimeMs: after.ctimeMs,
@@ -381,18 +385,18 @@ function readSnapshot(root, id, aliases = [], cache = null) {
   // Only the official index needs structured identity normalization because
   // targetBytes rewrites its ownerConversationId during a copy.
   const transcripts = [...files].filter(([key]) => /^projects\/[^/]+\/__session__\.jsonl$/.test(key));
-  if (transcripts.length > 1) throw Error('会话消息文件不唯一，未同步');
+  if (transcripts.length > 1) throw Error('会话消息文件不唯一 未同步');
   let records = null, transcriptKey = null;
   if (transcripts.length) {
     transcriptKey = transcripts[0][0];
     const entry = transcripts[0][1];
     if (!(entry.records && entry.semantic && aliasesEqual(entry.semanticAliases, knownIds))) {
       const lines = entry.bytes.toString('utf8').split(/\r?\n/).filter(line => line.trim());
-      if (!lines.length) throw Error('会话消息文件为空，未同步');
+      if (!lines.length) throw Error('会话消息文件为空 未同步');
       entry.records = lines.map(line => {
         let record;
-        try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏，未同步'); }
-        if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.type !== 'string') throw Error('会话消息格式不受支持，未同步');
+        try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏 未同步'); }
+        if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.type !== 'string') throw Error('会话消息格式不受支持 未同步');
         // session-meta is an activation journal entry. It may be appended on
         // only one account after navigation, so it must not change the
         // conversation continuation shape used for sync decisions.
@@ -401,7 +405,7 @@ function readSnapshot(root, id, aliases = [], cache = null) {
       });
       entry.records = entry.records.filter(Boolean);
       // Require actual messages: a metadata-only journal is not an empty base.
-      if (!lines.some(line => JSON.parse(line).type === 'message')) throw Error('会话消息文件没有消息，未同步');
+      if (!lines.some(line => JSON.parse(line).type === 'message')) throw Error('会话消息文件没有消息 未同步');
       entry.semantic = digest(entry.records.join('\n'));
       entry.semanticAliases = [...knownIds];
     }
@@ -410,13 +414,13 @@ function readSnapshot(root, id, aliases = [], cache = null) {
   const indexEntry = files.get('artifact-index/__session__.json');
   if (indexEntry && !(indexEntry.semantic && aliasesEqual(indexEntry.semanticAliases, knownIds))) {
     let value;
-    try { value = JSON.parse(indexEntry.bytes.toString('utf8')); } catch (_) { throw Error('会话产物索引损坏，未同步'); }
+    try { value = JSON.parse(indexEntry.bytes.toString('utf8')); } catch (_) { throw Error('会话产物索引损坏 未同步'); }
     indexEntry.semantic = digest(JSON.stringify(canonical(value, knownIds)));
     indexEntry.semanticAliases = [...knownIds];
   }
   for (const [key, entry] of files) {
     if (!entry.semantic) entry.semantic = entry.hash;
-    if (cache) {
+    if (cache && options.cacheWrites !== false) {
       cache.set(entry.relative, {
         size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs,
         hash: entry.hash, mode: entry.mode, semantic: entry.semantic,
@@ -429,7 +433,10 @@ function readSnapshot(root, id, aliases = [], cache = null) {
 }
 
 function validSessionId(id) {
-  return typeof id === 'string' && !!id && !/[/\\\x00]/.test(id) && id !== '.' && id !== '..';
+  // 与 daemon 的 isValidSessionId 保持同一口径：控制字符与 Windows 保留字符
+  // 一律拒绝，避免同一份 id 在面板能删、在同步侧却能穿过路径拼接。
+  return typeof id === 'string' && !!id && id.length <= 200 &&
+    !/[/\\\x00-\x1f\x7f<>:"|?*]/.test(id) && id !== '.' && id !== '..';
 }
 
 function sameFileStat(expected, actual, size = actual.size) {
@@ -455,14 +462,14 @@ async function hashFileAsync(file, expected = null) {
     size += chunk.length;
   }
   const after = await fs.promises.stat(file);
-  if (expected && !sameFileStat(expected, after, size)) throw Error('会话文件正在变化，请稍后重试');
+  if (expected && !sameFileStat(expected, after, size)) throw Error('会话文件正在变化 请稍后重试');
   return { hash: hash.digest('hex'), size, stat: after };
 }
 
 async function readStableBytesAsync(entry) {
   const bytes = await fs.promises.readFile(entry.sourcePath);
   const after = await fs.promises.stat(entry.sourcePath);
-  if (!sameFileStat(entry, after, bytes.length)) throw Error('会话文件正在变化，请稍后重试');
+  if (!sameFileStat(entry, after, bytes.length)) throw Error('会话文件正在变化 请稍后重试');
   return bytes;
 }
 
@@ -479,9 +486,9 @@ async function readTranscriptAsync(file, stat, knownIds) {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     if (!line.trim()) return;
     let record;
-    try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏，未同步'); }
+    try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏 未同步'); }
     if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.type !== 'string') {
-      throw Error('会话消息格式不受支持，未同步');
+      throw Error('会话消息格式不受支持 未同步');
     }
     if (record.type === 'session-meta') return;
     const recordHash = digest(JSON.stringify(canonicalTranscriptRecord(record, knownIds)));
@@ -507,17 +514,17 @@ async function readTranscriptAsync(file, stat, knownIds) {
   pending += decoder.end();
   consume(pending);
   const after = await fs.promises.stat(file);
-  if (!sameFileStat(stat, after, size)) throw Error('会话文件正在变化，请稍后重试');
-  if (!lineCount) throw Error('会话消息文件为空，未同步');
-  if (!hasMessage) throw Error('会话消息文件没有消息，未同步');
+  if (!sameFileStat(stat, after, size)) throw Error('会话文件正在变化 请稍后重试');
+  if (!lineCount) throw Error('会话消息文件为空 未同步');
+  if (!hasMessage) throw Error('会话消息文件没有消息 未同步');
   return { hash: fileHash.digest('hex'), records, semantic: semanticHash.digest('hex') };
 }
 
-async function readSnapshotAsync(root, id, aliases = [], cache = null) {
+async function readSnapshotAsync(root, id, aliases = [], cache = null, options = {}) {
   if (!validSessionId(id)) throw Error('无效的会话标识');
   root = await fs.promises.realpath(path.resolve(root));
   const rootStat = await fs.promises.lstat(root);
-  if (rootStat.isSymbolicLink()) throw Error('会话目录包含符号链接，未同步');
+  if (rootStat.isSymbolicLink()) throw Error('会话目录包含符号链接 未同步');
   if (!rootStat.isDirectory()) throw Error('会话目录无法读取');
   const knownIds = Array.from(new Set([id, ...aliases]));
   const files = new Map();
@@ -609,14 +616,14 @@ async function readSnapshotAsync(root, id, aliases = [], cache = null) {
   await visit('artifact-index/' + id + '.json', 'artifact-index/__session__.json');
 
   const transcripts = [...files].filter(([key]) => /^projects\/[^/]+\/__session__\.jsonl$/.test(key));
-  if (transcripts.length > 1) throw Error('会话消息文件不唯一，未同步');
+  if (transcripts.length > 1) throw Error('会话消息文件不唯一 未同步');
   let records = null, transcriptKey = null;
   if (transcripts.length) {
     transcriptKey = transcripts[0][0];
     const entry = transcripts[0][1];
     if (!(entry.records && entry.semantic && aliasesEqual(entry.semanticAliases, knownIds))) {
       const parsed = await readTranscriptAsync(entry.sourcePath, entry, knownIds);
-      if (parsed.hash !== entry.hash) throw Error('会话文件正在变化，请稍后重试');
+      if (parsed.hash !== entry.hash) throw Error('会话文件正在变化 请稍后重试');
       entry.records = parsed.records;
       entry.semantic = parsed.semantic;
       entry.semanticAliases = [...knownIds];
@@ -629,14 +636,14 @@ async function readSnapshotAsync(root, id, aliases = [], cache = null) {
     try { value = JSON.parse((await readStableBytesAsync(indexEntry)).toString('utf8')); }
     catch (error) {
       if (/变化/.test(String(error && error.message))) throw error;
-      throw Error('会话产物索引损坏，未同步');
+      throw Error('会话产物索引损坏 未同步');
     }
     indexEntry.semantic = digest(JSON.stringify(canonical(value, knownIds)));
     indexEntry.semanticAliases = [...knownIds];
   }
   for (const entry of files.values()) {
     if (!entry.semantic) entry.semantic = entry.hash;
-    if (cache) cache.set(entry.relative, {
+    if (cache && options.cacheWrites !== false) cache.set(entry.relative, {
       size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs,
       hash: entry.hash, mode: entry.mode, semantic: entry.semantic,
       aliases: entry.semanticAliases ? [...entry.semanticAliases] : null,
@@ -741,13 +748,13 @@ async function readSessionQuickFingerprintAsync(root, id) {
 
 function compareSnapshots(left, right) {
   const a = left.records, b = right.records;
-  if (!a && !b) throw Error('双方会话消息文件均缺失，未同步');
+  if (!a && !b) throw Error('双方会话消息文件均缺失 未同步');
   if (!a || !b) {
     const missing = a ? right : left, complete = a ? left : right;
     // A missing journal is repairable only when surviving supporting files
     // agree. Unknown/different surviving content is never discarded.
     for (const [key, file] of missing.files) {
-      if (!complete.files.has(key) || complete.files.get(key).semantic !== file.semantic) throw Error('会话消息缺失且附属文件不一致，未覆盖');
+      if (!complete.files.has(key) || complete.files.get(key).semantic !== file.semantic) throw Error('会话消息缺失且附属文件不一致 未覆盖');
     }
     return { kind: a ? 'left-extends' : 'right-extends' };
   }
@@ -827,7 +834,7 @@ async function selectTargetSnapshot(source, targetIds, readTarget, preferredId) 
 }
 
 function unchanged(snapshot) {
-  const now = readSnapshot(snapshot.root, snapshot.id, snapshot.aliases, snapshot.cache || null);
+  const now = snapshot.reread ? snapshot.reread() : readSnapshot(snapshot.root, snapshot.id, snapshot.aliases, snapshot.cache || null);
   return now.files.size === snapshot.files.size && [...snapshot.files].every(([key, file]) => now.files.get(key)?.hash === file.hash);
 }
 
@@ -839,75 +846,122 @@ async function removeSyncBackupAsync(backup) {
   try { await fs.promises.rm(backup, { recursive: true, force: true }); } catch (_) {}
 }
 
-// Successful and fully rolled-back syncs have no remaining reader for their
-// snapshots. Keep only recovery-needed backups, and age out crash leftovers
-// when the daemon starts so old versions cannot grow the data directory forever.
-function pruneSyncBackups(backupRoot, options = {}) {
+function measureSyncBackupTree(root) {
+  const totals = { bytes: 0, files: 0 };
+  let rootInfo;
+  try { rootInfo = fs.lstatSync(root); } catch (_) { return totals; }
+  if (rootInfo.isSymbolicLink()) return totals;
+  if (rootInfo.isFile()) return { bytes: rootInfo.size, files: 1 };
+  if (!rootInfo.isDirectory()) return totals;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { stack.push(full); continue; }
+      if (!entry.isFile()) continue;
+      try {
+        const info = fs.statSync(full);
+        totals.bytes += info.size;
+        totals.files += 1;
+      } catch (_) {}
+    }
+  }
+  return totals;
+}
+
+// Shared plan for both preview and execution. Successful and fully rolled-back
+// syncs have no remaining reader for their snapshots, so they are always
+// removable. Recovery-needed/committing backups stay untouched. Prepared or
+// status-less crash leftovers are removed by age or beyond the retained count.
+function planSyncBackupCleanup(backupRoot, options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
-  const maxAgeMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0
-    ? options.maxAgeMs : DEFAULT_SYNC_BACKUP_MAX_AGE_MS;
-  const result = { removed: 0, retainedRecovery: 0 };
+  const hasMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0;
+  const hasDays = Number.isFinite(options.maxAgeDays) && options.maxAgeDays >= 0;
+  const maxAgeMs = hasMs ? options.maxAgeMs : hasDays ? options.maxAgeDays * 86400000 : DEFAULT_SYNC_BACKUP_MAX_AGE_MS;
+  const keepCount = Number.isInteger(options.keepCount) && options.keepCount >= 0 ? options.keepCount : null;
+  const measureBytes = options.measureBytes !== false;
+  const result = {
+    items: [], recoveryItems: [], retainedRecovery: 0, retainedRecoveryBytes: 0, retainedRecoveryFiles: 0,
+    recoveryBytes: 0, pendingCount: 0, totalCount: 0, totalBytes: 0, totalFiles: 0,
+    removableCount: 0, removableBytes: 0, removableFiles: 0, maxAgeMs, keepCount,
+  };
   let entries;
   try { entries = fs.readdirSync(backupRoot, { withFileTypes: true }); }
   catch (_) { return result; }
+  const list = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || !SYNC_BACKUP_DIR.test(entry.name)) continue;
-    const backup = path.join(backupRoot, entry.name);
+    const dir = path.join(backupRoot, entry.name);
     let status = '';
     try {
-      const journal = JSON.parse(fs.readFileSync(path.join(backup, 'journal.json'), 'utf8'));
+      const journal = JSON.parse(fs.readFileSync(path.join(dir, 'journal.json'), 'utf8'));
       status = typeof journal.status === 'string' ? journal.status : '';
     } catch (_) {}
-    if (status === 'recovery-needed') { result.retainedRecovery++; continue; }
-    let ageMs = 0;
-    try { ageMs = Math.max(0, now - fs.statSync(backup).mtimeMs); } catch (_) { continue; }
-    const remove = status === 'committed' || status === 'rolled-back' ||
-      (ageMs >= maxAgeMs && (status === 'prepared' || !status));
-    if (!remove) continue;
-    try { fs.rmSync(backup, { recursive: true, force: true }); result.removed++; } catch (_) {}
+    let mtimeMs = 0;
+    try { mtimeMs = fs.statSync(dir).mtimeMs; } catch (_) { continue; }
+    const size = measureBytes ? measureSyncBackupTree(dir) : { bytes: 0, files: 0 };
+    list.push({ name: entry.name, dir, status, mtimeMs, bytes: size.bytes, files: size.files });
   }
+  list.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+  const recovery = [];
+  const pending = [];
+  const completed = [];
+  for (const item of list) {
+    result.totalCount++;
+    result.totalBytes += item.bytes;
+    result.totalFiles += item.files;
+    if (item.status === 'recovery-needed' || item.status === 'committing') recovery.push(item);
+    else if (item.status === 'committed' || item.status === 'rolled-back') completed.push(item);
+    else if (item.status === 'prepared' || !item.status) pending.push(item);
+  }
+  result.retainedRecovery = recovery.length;
+  result.retainedRecoveryBytes = recovery.reduce((sum, item) => sum + item.bytes, 0);
+  result.retainedRecoveryFiles = recovery.reduce((sum, item) => sum + item.files, 0);
+  result.recoveryBytes = result.retainedRecoveryBytes;
+  result.recoveryItems = recovery.map((item) => ({ ...item, modifiedAt: Math.round(item.mtimeMs) }));
+  result.pendingCount = pending.length;
+  const removable = [];
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index];
+    const ageMs = Math.max(0, now - item.mtimeMs);
+    const expired = ageMs >= maxAgeMs;
+    const overLimit = keepCount !== null && index >= keepCount;
+    if (!expired && !overLimit) continue;
+    removable.push({ ...item, reason: expired ? 'expired' : 'over-limit' });
+  }
+  for (const item of completed) removable.push({ ...item, reason: 'completed' });
+  result.items = removable.map((item) => ({ ...item, modifiedAt: Math.round(item.mtimeMs) }));
+  result.removableCount = removable.length;
+  result.removableBytes = removable.reduce((sum, item) => sum + item.bytes, 0);
+  result.removableFiles = removable.reduce((sum, item) => sum + item.files, 0);
   return result;
+}
+
+function pruneSyncBackups(backupRoot, options = {}) {
+  const plan = planSyncBackupCleanup(backupRoot, { ...options, measureBytes: false });
+  let removed = 0;
+  for (const item of plan.items) {
+    try { fs.rmSync(item.dir, { recursive: true, force: true }); removed++; } catch (_) {}
+  }
+  return { removed, retainedRecovery: plan.retainedRecovery };
 }
 
 // Return lightweight operational metadata for the local rollback area. This
 // deliberately reads directory entries and stat metadata only; backup
 // contents never leave the machine and are never included in the response.
 function inspectSyncBackups(backupRoot) {
-  const result = { count: 0, totalBytes: 0, recoveryCount: 0, recoveryBytes: 0, pendingCount: 0 };
-  let entries;
-  try { entries = fs.readdirSync(backupRoot, { withFileTypes: true }); }
-  catch (_) { return result; }
-  const sizeOf = (file) => {
-    let info;
-    try { info = fs.lstatSync(file); } catch (_) { return 0; }
-    if (info.isSymbolicLink()) return 0;
-    if (info.isFile()) return info.size;
-    if (!info.isDirectory()) return 0;
-    let total = 0;
-    let children;
-    try { children = fs.readdirSync(file); } catch (_) { return 0; }
-    for (const child of children) total += sizeOf(path.join(file, child));
-    return total;
+  const plan = planSyncBackupCleanup(backupRoot, { measureBytes: true });
+  return {
+    count: plan.totalCount,
+    totalBytes: plan.totalBytes,
+    recoveryCount: plan.retainedRecovery,
+    recoveryBytes: plan.retainedRecoveryBytes,
+    pendingCount: plan.pendingCount,
   };
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !SYNC_BACKUP_DIR.test(entry.name)) continue;
-    const backup = path.join(backupRoot, entry.name);
-    let status = '';
-    try {
-      const journal = JSON.parse(fs.readFileSync(path.join(backup, 'journal.json'), 'utf8'));
-      status = typeof journal.status === 'string' ? journal.status : '';
-    } catch (_) {}
-    const bytes = sizeOf(backup);
-    result.count++;
-    result.totalBytes += bytes;
-    if (status === 'recovery-needed') {
-      result.recoveryCount++;
-      result.recoveryBytes += bytes;
-    } else if (status === 'prepared' || !status) {
-      result.pendingCount++;
-    }
-  }
-  return result;
 }
 
 function targetRelative(logical, id) {
@@ -921,9 +975,9 @@ function changedTargetFiles(changes, target) {
     if (seen.has(change.key)) continue;
     seen.add(change.key);
     const file = target.files.get(change.key);
-    // New source files have no old target bytes to restore. Only files that
-    // will be overwritten or deleted need a rollback copy.
-    if (file) entries.push([change.key, file]);
+    // New source files have no old target bytes to restore. Append changes are
+    // rolled back by truncating to appendFrom, so they need no full backup copy.
+    if (file && change.appendFrom == null) entries.push([change.key, file]);
   }
   return entries;
 }
@@ -935,9 +989,9 @@ function changedTargetFiles(changes, target) {
 function rebindTranscriptLine(line, aliases, id) {
   if (!line.trim()) return line;
   let record;
-  try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏，未同步'); }
+  try { record = JSON.parse(line); } catch (_) { throw Error('会话消息文件未写完或已损坏 未同步'); }
   if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.type !== 'string') {
-    throw Error('会话消息格式不受支持，未同步');
+    throw Error('会话消息格式不受支持 未同步');
   }
   if (record.sessionId === id || !aliases.includes(record.sessionId)) return line;
   record.sessionId = id;
@@ -973,6 +1027,177 @@ async function reboundTranscriptInfo(file, aliases, id) {
   return { hash: hash.digest('hex'), size };
 }
 
+function transcriptRecordsPrefix(oldRecords, newRecords) {
+  if (!Array.isArray(oldRecords) || !Array.isArray(newRecords)) return false;
+  if (oldRecords.length > newRecords.length) return false;
+  for (let i = 0; i < oldRecords.length; i++) if (oldRecords[i] !== newRecords[i]) return false;
+  return true;
+}
+
+// Incremental plan for a rebounded transcript: while hashing the full new
+// output, compare it byte-for-byte against the existing target file. When the
+// old target is an exact prefix of the new output, only the tail is appended so
+// long conversations do not copy and back up the whole file on every update.
+async function reboundTranscriptPlan(file, aliases, id, oldFile) {
+  const hash = crypto.createHash('sha256');
+  const oldSize = oldFile && Number.isFinite(oldFile.size) ? oldFile.size : -1;
+  let prefixOk = oldSize >= 0 && typeof oldFile.sourcePath === 'string';
+  let handle = null;
+  if (prefixOk) {
+    try {
+      handle = await fs.promises.open(oldFile.sourcePath, 'r');
+      if ((await handle.stat()).size !== oldSize) prefixOk = false;
+    } catch (_) { prefixOk = false; }
+  }
+  let size = 0;
+  let compared = 0;
+  try {
+    for await (const chunk of reboundTranscript(file, aliases, id)) {
+      const bytes = Buffer.from(chunk, 'utf8');
+      hash.update(bytes);
+      if (prefixOk && compared < oldSize) {
+        const take = Math.min(bytes.length, oldSize - compared);
+        if (take > 0) {
+          const probe = Buffer.allocUnsafe(take);
+          let read;
+          try { read = await handle.read(probe, 0, take, compared); }
+          catch (_) { read = null; }
+          if (!read || read.bytesRead !== take || Buffer.compare(probe, bytes.subarray(0, take)) !== 0) prefixOk = false;
+          else compared += take;
+        }
+      }
+      size += bytes.length;
+    }
+  } finally {
+    if (handle) { try { await handle.close(); } catch (_) {} }
+  }
+  const digestValue = hash.digest('hex');
+  if (prefixOk && oldSize >= 0 && compared === oldSize && size > oldSize) {
+    return { hash: digestValue, size, appendFrom: oldSize, oldHash: oldFile.hash };
+  }
+  return { hash: digestValue, size };
+}
+
+async function appendTranscriptDelta(sourceFile, aliases, id, targetFile, appendFrom) {
+  let handle = null;
+  try {
+    handle = await fs.promises.open(targetFile, 'r+');
+    const info = await handle.stat();
+    if (info.size !== appendFrom) throw Error('目标会话正在变化 已停止同步');
+    let skipped = 0;
+    let position = appendFrom;
+    for await (const chunk of reboundTranscript(sourceFile, aliases, id)) {
+      let bytes = Buffer.from(chunk, 'utf8');
+      if (skipped < appendFrom) {
+        const drop = Math.min(bytes.length, appendFrom - skipped);
+        skipped += drop;
+        if (drop === bytes.length) continue;
+        bytes = bytes.subarray(drop);
+      }
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, position);
+        if (!bytesWritten) throw Error('会话文件写入失败');
+        offset += bytesWritten;
+        position += bytesWritten;
+      }
+    }
+    if (skipped < appendFrom) throw Error('源会话正在变化 已停止同步');
+    await handle.sync();
+  } finally {
+    if (handle) { try { await handle.close(); } catch (_) {} }
+  }
+}
+
+async function hashFilePrefixAsync(file, limit) {
+  const hash = crypto.createHash('sha256');
+  if (!limit) return hash.digest('hex');
+  let read = 0;
+  for await (const chunk of fs.createReadStream(file, { start: 0, end: limit - 1, highWaterMark: 1024 * 1024 })) {
+    hash.update(chunk);
+    read += chunk.length;
+  }
+  return read === limit ? hash.digest('hex') : null;
+}
+
+function hashFilePrefixSync(file, limit) {
+  const hash = crypto.createHash('sha256');
+  if (!limit) return hash.digest('hex');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let position = 0;
+    while (position < limit) {
+      const want = Math.min(buffer.length, limit - position);
+      const read = fs.readSync(fd, buffer, 0, want, position);
+      if (!read) return null;
+      hash.update(buffer.subarray(0, read));
+      position += read;
+    }
+    return hash.digest('hex');
+  } finally { fs.closeSync(fd); }
+}
+
+// Crash recovery for incremental append transactions. A prepared journal that
+// recorded appendFrom/oldHash can be rolled back by truncating the target back
+// to the old length once its prefix is verified to equal the old content.
+function recoverSyncBackups(backupRoot, options = {}) {
+  const result = { recovered: 0, retained: 0, failed: 0 };
+  const targetRoot = options.targetRoot ? path.resolve(options.targetRoot) : null;
+  let entries;
+  try { entries = fs.readdirSync(backupRoot, { withFileTypes: true }); }
+  catch (_) { return result; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !SYNC_BACKUP_DIR.test(entry.name)) continue;
+    const backup = path.join(backupRoot, entry.name);
+    const journalFile = path.join(backup, 'journal.json');
+    let journal;
+    try { journal = JSON.parse(fs.readFileSync(journalFile, 'utf8')); } catch (_) { continue; }
+    if (!journal || typeof journal !== 'object') continue;
+    // A crash after the DB commit may leave the journal at "committing":
+    // the append is already visible to the database, so rolling it back would
+    // destroy committed data. Keep the backup for explicit recovery instead.
+    if (journal.status === 'committing') {
+      journal.status = 'recovery-needed';
+      try { fs.writeFileSync(journalFile, JSON.stringify(journal), { mode: 0o600 }); } catch (_) {}
+      result.failed++;
+      result.retained++;
+      continue;
+    }
+    if (journal.status !== 'prepared') continue;
+    const changes = Array.isArray(journal.changes) ? journal.changes : [];
+    const appendChanges = changes.filter(change => change && Number.isFinite(change.appendFrom) && typeof change.oldHash === 'string');
+    if (!appendChanges.length) continue;
+    if (!targetRoot) { result.retained++; continue; }
+    let ok = true;
+    for (const change of appendChanges) {
+      try {
+        const file = safePath(targetRoot, change.relative);
+        const info = fs.lstatSync(file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size < change.appendFrom) { ok = false; break; }
+        if (hashFilePrefixSync(file, change.appendFrom) !== change.oldHash) { ok = false; break; }
+        if (info.size !== change.appendFrom) fs.truncateSync(file, change.appendFrom);
+        if (Number.isFinite(change.oldMtimeMs)) fs.utimesSync(file, new Date(change.oldMtimeMs), new Date(change.oldMtimeMs));
+        if (Number.isFinite(change.oldMode)) fs.chmodSync(file, change.oldMode);
+      } catch (_) { ok = false; break; }
+    }
+    if (!ok) {
+      result.failed++;
+      result.retained++;
+      journal.status = 'recovery-needed';
+      try { fs.writeFileSync(journalFile, JSON.stringify(journal), { mode: 0o600 }); } catch (_) {}
+      continue;
+    }
+    result.recovered++;
+    const hasOtherChanges = changes.some(change => !(change && Number.isFinite(change.appendFrom) && typeof change.oldHash === 'string'));
+    journal.status = hasOtherChanges ? 'recovery-needed' : 'rolled-back';
+    if (hasOtherChanges) result.retained++;
+    try { fs.writeFileSync(journalFile, JSON.stringify(journal), { mode: 0o600 }); } catch (_) {}
+    if (!hasOtherChanges) removeSyncBackup(backup);
+  }
+  return result;
+}
+
 function targetBytes(key, file, source, target) {
   if (/^projects\/[^/]+\/__session__\.jsonl$/.test(key)) {
     return Buffer.from(file.bytes.toString('utf8').split('\n')
@@ -1004,7 +1229,7 @@ async function applySnapshot(source, target, options) {
   }
   const backupEntries = changedTargetFiles(changes, target);
   await guard();
-  if (!unchanged(source) || !unchanged(target)) throw Error('会话文件正在变化，请稍后重试');
+  if (!unchanged(source) || !unchanged(target)) throw Error('会话文件正在变化 请稍后重试');
   fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
   const backup = fs.mkdtempSync(path.join(backupRoot, 'sync-'));
   fs.chmodSync(backup, 0o700);
@@ -1026,10 +1251,10 @@ async function applySnapshot(source, target, options) {
   }
   let totalBytes = 0;
   const verifyPublished = () => {
-    if (!unchanged(source)) throw Error('源会话正在变化，已停止同步');
-    const now = readSnapshot(target.root, target.id, target.aliases, target.cache || null);
+    if (!unchanged(source)) throw Error('源会话正在变化 已停止同步');
+    const now = target.reread ? target.reread() : readSnapshot(target.root, target.id, target.aliases, target.cache || null);
     if (now.files.size !== expected.size || [...expected].some(([key, hash]) => now.files.get(key)?.hash !== hash)) {
-      throw Error('目标会话正在变化，已停止同步');
+      throw Error('目标会话正在变化 已停止同步');
     }
     totalBytes = now.totalBytes;
   };
@@ -1037,12 +1262,12 @@ async function applySnapshot(source, target, options) {
   try {
     // Snapshot all old bytes before publication. Recheck after the async guard.
     await guard();
-    if (!unchanged(source) || !unchanged(target)) throw Error('会话文件正在变化，请稍后重试');
+    if (!unchanged(source) || !unchanged(target)) throw Error('会话文件正在变化 请稍后重试');
     for (const change of changes) {
-      const file = safePath(target.root, change.relative);
+      const file = target.resolvePath ? target.resolvePath(change.key) : safePath(target.root, change.relative);
       const old = target.files.get(change.key);
       const exists = fs.existsSync(file);
-      if (old ? !exists || digest(fs.readFileSync(file)) !== old.hash : exists) throw Error('目标会话正在变化，已停止同步');
+      if (old ? !exists || digest(fs.readFileSync(file)) !== old.hash : exists) throw Error('目标会话正在变化 已停止同步');
       if (change.bytes === null) fs.unlinkSync(file);
       else {
         fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1058,13 +1283,18 @@ async function applySnapshot(source, target, options) {
       applied.push(change);
     }
     verifyPublished();
+    // Persist the commit intent before the DB transaction: a crash after the
+    // DB commit must leave a recognizable state so recovery never truncates
+    // an already-committed append.
+    journal.status = 'committing';
+    save();
     // The DB adapter calls this again after its asynchronous row/idle checks.
     await commit(verifyPublished);
     journal.status = 'committed';
     // Metadata already committed: a journal I/O failure must not undo files.
     let journalPending = false;
     try { save(); } catch (_) { journalPending = true; }
-    removeSyncBackup(backup);
+    if (!journalPending) removeSyncBackup(backup);
     // Count only newly published payload bytes. Backups, unchanged files and
     // removals are not copied session data; rolled-back writes never reach here.
     const copiedBytes = changes.reduce((sum, change) => sum + (change.bytes ? change.bytes.length : 0), 0);
@@ -1074,7 +1304,7 @@ async function applySnapshot(source, target, options) {
     let incomplete = false;
     for (const change of applied.reverse()) {
       try {
-        const file = safePath(target.root, change.relative);
+        const file = target.resolvePath ? target.resolvePath(change.key) : safePath(target.root, change.relative);
         if (change.bytes === null ? fs.existsSync(file) : !fs.existsSync(file) || digest(fs.readFileSync(file)) !== digest(change.bytes)) { incomplete = true; continue; }
         const old = target.files.get(change.key);
         if (old) {
@@ -1097,7 +1327,10 @@ async function unchangedAsync(snapshot) {
 }
 
 async function targetBytesAsync(key, file, source, target) {
-  if (source.rewriteBytes) return source.rewriteBytes(key, file, target);
+  if (source.rewriteBytes) {
+    const rewritten = source.rewriteBytes(key, file, target);
+    if (rewritten) return rewritten;
+  }
   if (key !== 'artifact-index/__session__.json') return null;
   const bytes = await readStableBytesAsync(file);
   const index = JSON.parse(bytes.toString('utf8'));
@@ -1124,13 +1357,25 @@ async function applySnapshotAsync(source, target, options) {
     if (repairIdentityOnly && key !== source.transcriptKey) continue;
     if (missingOnly && target.files.has(key)) continue;
     const bytes = await targetBytesAsync(key, file, source, target);
-    const rebind = !source.rewriteBytes && /^projects\/[^/]+\/__session__\.jsonl$/.test(key);
-    const rewritten = rebind ? await reboundTranscriptInfo(file, source.aliases, target.id) : null;
+    const rebind = !bytes && /^projects\/[^/]+\/__session__\.jsonl$/.test(key);
+    let rewritten = null;
+    if (rebind) {
+      const oldTarget = target.files.get(key);
+      const oldRecords = oldTarget && (oldTarget.records || (key === target.transcriptKey ? target.records : null));
+      const newRecords = file.records || (key === source.transcriptKey ? source.records : null);
+      const canAppend = !repairIdentityOnly && source.id !== target.id && oldTarget && oldTarget.sourcePath &&
+        oldTarget.size >= 0 && transcriptRecordsPrefix(oldRecords, newRecords);
+      rewritten = canAppend
+        ? await reboundTranscriptPlan(file, source.aliases, target.id, oldTarget)
+        : await reboundTranscriptInfo(file, source.aliases, target.id);
+    }
     const hash = rewritten ? rewritten.hash : bytes ? digest(bytes) : file.hash;
     if (target.files.get(key)?.hash === hash) continue;
     changes.push({
       key, relative: target.resolveRelative ? target.resolveRelative(key) : targetRelative(key, target.id), bytes, sourceFile: file,
       rebind, hash, size: rewritten ? rewritten.size : bytes ? bytes.length : file.size, mode: file.mode, mtimeMs: file.mtimeMs,
+      appendFrom: rewritten && rewritten.appendFrom != null ? rewritten.appendFrom : null,
+      oldHash: rewritten && rewritten.appendFrom != null ? rewritten.oldHash : null,
     });
   }
   if (!missingOnly) for (const [key, file] of target.files) {
@@ -1139,7 +1384,7 @@ async function applySnapshotAsync(source, target, options) {
   if (repairIdentityOnly && !changes.length) return { copied: 0, copiedBytes: 0, totalBytes: target.totalBytes };
   const backupEntries = changedTargetFiles(changes, target);
   await guard();
-  if (!await unchangedAsync(source) || !await unchangedAsync(target)) throw Error('会话文件正在变化，请稍后重试');
+  if (!await unchangedAsync(source) || !await unchangedAsync(target)) throw Error('会话文件正在变化 请稍后重试');
   await fs.promises.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   const backup = await fs.promises.mkdtemp(path.join(backupRoot, 'sync-'));
   await fs.promises.chmod(backup, 0o700);
@@ -1153,7 +1398,17 @@ async function applySnapshotAsync(source, target, options) {
   const journal = {
     version: 1, sourceId: source.id, targetId: target.id, status: 'prepared', metadata: options.metadata || null,
     files: backupEntries.map(([key, file]) => ({ key, relative: file.relative, mode: file.mode, mtimeMs: file.mtimeMs })),
-    changes: changes.map(change => ({ relative: change.relative, hash: change.hash })),
+    changes: changes.map(change => {
+      const entry = { relative: change.relative, hash: change.hash };
+      if (change.appendFrom != null) {
+        const old = target.files.get(change.key);
+        entry.appendFrom = change.appendFrom;
+        entry.oldHash = change.oldHash;
+        entry.oldMode = old ? old.mode : null;
+        entry.oldMtimeMs = old ? old.mtimeMs : null;
+      }
+      return entry;
+    }),
   };
   const journalFile = path.join(backup, 'journal.json');
   const save = () => fs.promises.writeFile(journalFile, JSON.stringify(journal), { mode: 0o600 });
@@ -1165,24 +1420,33 @@ async function applySnapshotAsync(source, target, options) {
   }
   let totalBytes = 0;
   const verifyPublished = async () => {
-    if (!repairIdentityOnly && !await unchangedAsync(source)) throw Error('源会话正在变化，已停止同步');
+    if (!repairIdentityOnly && !await unchangedAsync(source)) throw Error('源会话正在变化 已停止同步');
     const now = target.reread ? await target.reread() : await readSnapshotAsync(target.root, target.id, target.aliases, target.cache || null);
     if (now.files.size !== expected.size || [...expected].some(([key, hash]) => now.files.get(key)?.hash !== hash)) {
-      throw Error('目标会话正在变化，已停止同步');
+      throw Error('目标会话正在变化 已停止同步');
     }
     totalBytes = now.totalBytes;
   };
   const applied = [];
   try {
     await guard();
-    if (!await unchangedAsync(source) || !await unchangedAsync(target)) throw Error('会话文件正在变化，请稍后重试');
+    if (!await unchangedAsync(source) || !await unchangedAsync(target)) throw Error('会话文件正在变化 请稍后重试');
     for (const change of changes) {
-      const file = await safePathAsync(target.root, change.relative);
+      const file = target.resolvePath ? await target.resolvePath(change.key) : await safePathAsync(target.root, change.relative);
       const old = target.files.get(change.key);
       const currentHash = await existingHashAsync(file);
-      if (old ? currentHash !== old.hash : currentHash !== null) throw Error('目标会话正在变化，已停止同步');
+      if (old ? currentHash !== old.hash : currentHash !== null) throw Error('目标会话正在变化 已停止同步');
       if (change.hash === null) {
         await fs.promises.unlink(file);
+      } else if (change.appendFrom != null) {
+        // Keep the existing target file and only append the new tail. If the
+        // append fails midway, the catch path truncates back to appendFrom.
+        applied.push(change);
+        await appendTranscriptDelta(change.sourceFile, source.aliases, target.id, file, change.appendFrom);
+        await fs.promises.chmod(file, change.mode || 0o600);
+        await fs.promises.utimes(file, new Date(change.mtimeMs), new Date(change.mtimeMs));
+        await onProgress({ bytes: change.size - change.appendFrom, relative: change.relative });
+        continue;
       } else {
         await fs.promises.mkdir(path.dirname(file), { recursive: true });
         const staged = path.join(path.dirname(file), '.wbs-sync-' + crypto.randomUUID());
@@ -1199,24 +1463,48 @@ async function applySnapshotAsync(source, target, options) {
           await fs.promises.rename(staged, file);
           // Report only after the published target has been replaced. The
           // daemon uses this to update the live "actual written" counter.
-          if (change.hash !== null) await onProgress({ bytes: change.size, relative: change.relative });
+          await onProgress({ bytes: change.size, relative: change.relative });
         } finally { try { await fs.promises.unlink(staged); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
       }
       applied.push(change);
     }
     await verifyPublished();
+    // Persist the commit intent before the DB transaction: a crash after the
+    // DB commit must leave a recognizable state so recovery never truncates
+    // an already-committed append.
+    journal.status = 'committing';
+    await save();
     await commit(verifyPublished);
     journal.status = 'committed';
     let journalPending = false;
     try { await save(); } catch (_) { journalPending = true; }
-    await removeSyncBackupAsync(backup);
-    const copiedBytes = changes.reduce((sum, change) => sum + (change.hash === null ? 0 : change.size), 0);
+    if (!journalPending) await removeSyncBackupAsync(backup);
+    const copiedBytes = changes.reduce((sum, change) => {
+      if (change.hash === null) return sum;
+      return sum + (change.appendFrom != null ? change.size - change.appendFrom : change.size);
+    }, 0);
     return { backup, copied: changes.length, copiedBytes, journalPending, totalBytes };
   } catch (error) {
     let incomplete = false;
     for (const change of applied.reverse()) {
       try {
-        const file = await safePathAsync(target.root, change.relative);
+        const file = target.resolvePath ? await target.resolvePath(change.key) : await safePathAsync(target.root, change.relative);
+        if (change.appendFrom != null) {
+          const old = target.files.get(change.key);
+          if (!old) { incomplete = true; continue; }
+          let info;
+          try { info = await fs.promises.stat(file); } catch (_) { incomplete = true; continue; }
+          if (!info.isFile() || info.size < change.appendFrom) { incomplete = true; continue; }
+          // Only truncate when the file is exactly what this operation
+          // published. If the official client appended more bytes after
+          // publication, the full hash differs and those bytes must survive.
+          const currentHash = await existingHashAsync(file);
+          if (currentHash !== change.hash) { incomplete = true; continue; }
+          if (info.size !== change.appendFrom) await fs.promises.truncate(file, change.appendFrom);
+          await fs.promises.chmod(file, old.mode || 0o600);
+          await fs.promises.utimes(file, new Date(old.mtimeMs), new Date(old.mtimeMs));
+          continue;
+        }
         const currentHash = await existingHashAsync(file);
         if (change.hash === null ? currentHash !== null : currentHash !== change.hash) { incomplete = true; continue; }
         const old = target.files.get(change.key);
@@ -1244,6 +1532,6 @@ async function repairRuntimeIdentity(snapshot, options) {
 
 module.exports = {
   readSessionSizes, readSnapshot, readSnapshotAsync, readSessionFingerprintAsync, readSessionQuickFingerprintAsync, compareSnapshots, selectTargetSnapshot,
-  applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, inspectSyncBackups,
+  applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, planSyncBackupCleanup, recoverSyncBackups, inspectSyncBackups,
   hashWorkerTimeoutMs, hashWorkerLimit,
 };

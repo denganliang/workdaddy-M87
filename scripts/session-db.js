@@ -27,8 +27,9 @@ const SESSION_DB_UNREADABLE = 'SESSION_DB_UNREADABLE';
 // 重试几次，别把一次瞬时故障直接暴露成“缺少数据库”。
 const READ_RETRY_DELAYS_MS = [50, 150, 400];
 // 只读连接默认 busy_timeout=0，客户端正在写库时读会立刻 SQLITE_BUSY。
-// node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口。
-const READ_BUSY_TIMEOUT_MS = 2000;
+// node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口；
+// 必须小于 READ_RETRY_BUDGET_MS，否则单次等待就会吃掉整个重试预算。
+const READ_BUSY_TIMEOUT_MS = 750;
 // 写路径（run/transaction）必须给同一个锁等待预算：官方客户端占库时，写操作
 // 应当等它释放再成功，而不是立刻 SQLITE_BUSY 把整次写入退化成失败。
 const WRITE_BUSY_TIMEOUT_MS = 8000;
@@ -109,7 +110,7 @@ function translateDbError(error, dbPath, action, options = {}) {
     // 写路径的 ACL 拒绝只能靠额外探测发现：stat 本身通常是成功的。
     const aclErrno = options.checkWritable === true ? probeWriteAccess(dbPath, probe) : '';
     if (probe.state === 'missing' && !aclErrno) {
-      const missing = new Error(`会话数据库尚未生成：${dbPath}`);
+      const missing = new Error(`会话数据库尚未生成 ${dbPath}`);
       missing.code = SESSION_DB_MISSING;
       missing.dbPath = dbPath;
       return missing;
@@ -117,9 +118,9 @@ function translateDbError(error, dbPath, action, options = {}) {
     const detail = probe.state === 'blocked'
       ? '路径被其他文件或目录占用'
       : (probe.state === 'unreadable' || aclErrno)
-        ? `无法读取（${probe.errno || aclErrno || '未知系统错误'}）`
+        ? `无法读取 ${probe.errno || aclErrno || '未知系统错误'}`
         : '文件被其他程序占用或没有读取权限';
-    const blocked = new Error(`会话数据库无法打开：${dbPath}（${detail}）`);
+    const blocked = new Error(`会话数据库无法打开 ${dbPath} ${detail}`);
     blocked.code = SESSION_DB_UNREADABLE;
     blocked.dbPath = dbPath;
     // ACL 拒绝是确定性失败，不能进多轮同步重试。
@@ -198,7 +199,7 @@ function assertParameterCount(sql, params) {
   if (!Array.isArray(params)) throw new TypeError('sqlite 参数必须是数组');
   const expected = parameterCount(sql);
   if (expected !== params.length) {
-    throw new Error(`sqlite 参数数量不匹配: SQL 需要 ${expected} 个，实际收到 ${params.length} 个`);
+    throw new Error(`sqlite 参数数量不匹配: SQL 需要 ${expected} 个 实际收到 ${params.length} 个`);
   }
 }
 
@@ -339,7 +340,7 @@ function assertSingleStatement(sql) {
     else if (ch === '[') state = 'bracket';
   }
   if (state === 'single' || state === 'double' || state === 'backtick' || state === 'bracket' || state === 'block-comment') {
-    throw new Error('sqlite 事务 SQL 包含未闭合的引号、标识符或注释');
+    throw new Error('sqlite 事务 SQL 包含未闭合的引号 标识符或注释');
   }
   if (!hasContent) throw new Error('sqlite 事务的每个 item 必须包含单条 SQL 语句');
   return { hasTrailingSemicolon };
@@ -503,7 +504,7 @@ function runCli(command, args, input) {
       if (code !== 0) {
         const detail = String(stderr || stdout).trim().slice(0, 500);
         if (/(?:unknown|unrecognized|bad) option.*json|unknown command.*json/i.test(detail)) {
-          settle(new Error('sqlite3 CLI 不支持 -json，无法安全解析结构化结果'));
+          settle(new Error('sqlite3 CLI 不支持 -json 无法安全解析结构化结果'));
           return;
         }
         settle(new Error(`sqlite3 CLI 执行失败(${code}): ${detail || (stdinError && stdinError.message) || '未知错误'}`));

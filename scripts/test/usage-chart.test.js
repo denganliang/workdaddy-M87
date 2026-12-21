@@ -110,7 +110,7 @@ test('用量弹窗接入堆叠图与按日/按周热力图', () => {
   assert.match(injectSource, /wireUsageHeat\(tokenDays\)/, '热力图必须独立接线');
   assert.match(injectSource, /state\.grain = button\.dataset\.stackGrain/);
   assert.match(injectSource, /tokenDaysFromStats\(stats, usageDays\('token'\)\)/, '每日汇总由同一函数铺平');
-  assert.match(injectSource, /'调用 ' \+ formatTokenCount\(item\.calls\) \+ ' · 输入 '/, '热力图悬浮必须展示请求数与四项构成');
+  assert.match(injectSource, /'调用 ' \+ formatTokenCount\(item\.calls\) \+ ' 输入 '/, '热力图悬浮必须展示请求数与四项构成');
   assert.match(injectSource, /\(date\.getDay\(\) \+ 6\) % 7/, '热力图按周一列对齐');
   assert.match(injectSource, /api\('\/api\/token-stats\?days=365'\)/, '热力图要单独取近一年数据');
   assert.match(injectSource, /data-heat-range="year"/, '热力图默认提供近一年范围');
@@ -127,6 +127,11 @@ test('浮层不再渲染热力图，上下文直接取官方口径', () => {
   // 上下文百分比与五类分解直接读宿主 contextUsage provider。
   assert.match(injectSource, /function usageFiberOf\(node\)[\s\S]{0,500}indexOf\('__reactFiber\$'\)/, '要从输入工具栏的 fiber 找 provider');
   assert.match(injectSource, /function usageProviderBridge\(\)[\s\S]{0,400}usageProvidersFromNode\(nodes\[j\]\)/, 'bridge 必须使用有顺序的落点列表遍历 fiber');
+  // CodeBuddy Agents 把 modelSelector 挂在输入区内部的子组件上：只向上找永远读不到
+  // 模型目录，面板的模型行会整列退化成首字母牌。
+  assert.match(injectSource, /function usageProvidersInSubtree\(node\)[\s\S]{0,700}props\.modelSelector/, '祖先链读不到目录时要在落点子树里补一次');
+  assert.match(injectSource, /var seedNodes = \[\];[\s\S]{0,900}usageProvidersInSubtree\(seedNodes\[s\]\)/, '落点要逐个向下找，命中为止');
+  assert.match(injectSource, /visited\+\+ < 900/, '子树遍历必须有预算上限');
   assert.match(injectSource, /providers\.contextUsage/, '必须读宿主 contextUsage');
   assert.match(injectSource, /usageByCategory/, '明细取宿主的五类分桶');
   for (const label of ['系统提示词', '工具及子智能体', '对话消息', '连接器及MCP', '技能']) {
@@ -221,7 +226,7 @@ test('日视图与周视图渲染出可悬停的格子', () => {
   api.renderUsageHeatmap(daily, days, (value) => String(value));
   assert.match(daily.innerHTML, /活跃天数<\/span><strong>2 \/ 3/);
   assert.match(daily.innerHTML, /data-heat-level="4"/, '最高单日必须是最深一级');
-  assert.match(daily.innerHTML, /data-heat-detail="调用 1 · 输入 6 · 输出 2 · 缓存读取 2 · 缓存写入 0"/, '悬浮详情要带四项构成');
+  assert.match(daily.innerHTML, /data-heat-detail="调用 1 输入 6 输出 2 缓存读取 2 缓存写入 0"/, '悬浮详情要带四项构成');
   assert.match(daily.innerHTML, /data-heat-label="2026-12-06"/);
 
   const weekDays = [
@@ -233,7 +238,7 @@ test('日视图与周视图渲染出可悬停的格子', () => {
   api.renderUsageWeeklyHeatmap(weekly, weekDays, (value) => String(value));
   assert.match(weekly.innerHTML, /wbs-heatmap-weekcell/, '周视图一格一周');
   assert.match(weekly.innerHTML, /活跃周数<\/span><strong>2 \/ 2/);
-  assert.match(weekly.innerHTML, /最高单周<\/span><strong>11-30 起 · 30/);
+  assert.match(weekly.innerHTML, /最高单周<\/span><strong>11-30 起 30/);
 });
 
 test('堆叠整形已纳入模块导出，供契约测试复用', () => {

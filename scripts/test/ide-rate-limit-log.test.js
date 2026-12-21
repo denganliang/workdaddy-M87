@@ -57,7 +57,7 @@ test('非 429、无模型名的行不产生限流事件', () => {
     '{"conversation_id":"c1","model":"deepseek-v4.1-flash","http_end_status_code":"200"}'), null);
   assert.equal(parse('[2026/12/9 08:18:17.818] [Error] [pid=8168] [ModelProvider] Error response: ' +
     'status=429, code=undefined, message=Request failed with status code 429'), null,
-    '只有状态码、没有模型名的行无法归属，跳过而不是写 unknown-model');
+    '只有状态码、没有模型名的行无法归属 跳过而不是写 unknown-model');
   assert.equal(parse(STREAM_FAILED_429), null, '独立解析器看不到会话模型时不能瞎猜');
 });
 
@@ -189,9 +189,18 @@ function rateLimitEventSandbox() {
     notified: 0,
     accountSwitchWatermark: 0,
     RATE_LIMIT_REASON_CODE: 6004,
+    MODEL_QUOTA_EXHAUST_REASON: 6004,
+    MODEL_QUOTA_PERIOD_MS: 86400000,
+    Date,
     currentAccount: () => sandbox.account,
     log: (line) => sandbox.logs.push(line),
     notifyAccountsUpdated: () => { sandbox.notified++; },
+    refreshAccountBilling: async () => { sandbox.billingRefreshed = (sandbox.billingRefreshed || 0) + 1; },
+    saveModelQuotaEstimateForLimit: async (value) => {
+      sandbox.estimates = sandbox.estimates || [];
+      sandbox.estimates.push(value);
+      if (sandbox.estimateThrows) throw new Error('反推失败');
+    },
     CREDIT_USAGE_STORE: {
       saveModelRateLimit: async (value) => { sandbox.saved.push(value); },
     },
@@ -227,6 +236,27 @@ test('IDE 限速事件按切号水位归属：早于水位或账号未知都跳�
   assert.equal(sandbox.saved[0].observedAt, 3000);
   assert.equal(sandbox.saved[0].source, 'ide-log');
   assert.equal(sandbox.notified, 1);
+});
+
+test('IDE 6004 当场反推额度落库，与 renderer 路径同源；反推失败不影响限流记录', async () => {
+  const sandbox = rateLimitEventSandbox();
+  // 6004 额度耗尽：限流记录 + 账单刷新 + 额度反推缺一不可。
+  assert.equal(await sandbox.handle({ modelId: 'hy4flash-free', observedAt: 3000, resetAt: 4000 }), true);
+  assert.equal(sandbox.saved.length, 1, '限流记录照常写');
+  assert.equal(sandbox.billingRefreshed, 1, '反推前先刷新当前账号账单，拿迟到修订');
+  assert.equal(sandbox.estimates.length, 1, '6004 当场反推一次额度');
+  assert.equal(sandbox.estimates[0].modelId, 'hy4flash-free');
+  assert.equal(sandbox.estimates[0].uid, 'uid-new');
+  assert.equal(sandbox.estimates[0].resetAt, 4000);
+  assert.equal(sandbox.notified, 1);
+
+  // 反推抛错不能影响限流记录与面板刷新。
+  const failing = rateLimitEventSandbox();
+  failing.estimateThrows = true;
+  assert.equal(await failing.handle({ modelId: 'hy4flash-free', observedAt: 3000, resetAt: 4000 }), true);
+  assert.equal(failing.saved.length, 1, '额度反推失败，限流记录仍落库');
+  assert.equal(failing.notified, 1, '面板照常刷新');
+  assert.match(failing.logs.at(-1), /反推额度失败/, '失败写诊断日志');
 });
 
 test('切号成功会更新限速水位，事件归属使用该水位', () => {

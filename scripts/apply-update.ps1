@@ -4,6 +4,7 @@
 param(
   [Parameter(Mandatory = $true)][Alias('SrcZip')][string]$SrcPackage,
   [string]$AppDir = '',
+  [string]$DataDir = '',
   [string]$Port = '47832',
   [string]$LogPath = '',
   [string]$AttemptId = 'unknown',
@@ -22,16 +23,34 @@ function Write-ApplyLog {
   $line = ("[apply] {0} {1}" -f (Get-Date -Format 'yyyy-MM-ddTHH:mm:ssK'), $Message)
   Write-Host $line
   # 直接写文件而不是只靠 Transcript：隐藏窗口的 Write-Host 没有接收方，
-  # 而 daemon 只解析 apply.log 的 FAILED/done 回执。
+  # 而 daemon 只解析 apply.log 的 FAILED/done 回执。统一写成 UTF-8 无 BOM，
+  # 与 apply-update.vbs 保持一致，避免混写 BOM 让读取方解码出乱码。
   if ($script:LogPath) {
     try {
       $logDir = Split-Path -Parent $script:LogPath
       if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
         New-Item -ItemType Directory -Force -Path $logDir | Out-Null
       }
-      Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+      [IO.File]::AppendAllText(
+        $script:LogPath,
+        $line + [Environment]::NewLine,
+        (New-Object System.Text.UTF8Encoding($false))
+      )
     } catch {}
   }
+}
+
+function Remove-Utf8Bom {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  try {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+      $trimmed = New-Object byte[] ($bytes.Length - 3)
+      [Array]::Copy($bytes, 3, $trimmed, 0, $trimmed.Length)
+      [IO.File]::WriteAllBytes($Path, $trimmed)
+    }
+  } catch {}
 }
 
 function Stop-ApplyTranscript {
@@ -189,12 +208,13 @@ $script:LogPath = $LogPath
 $transcriptStarted = $false
 if ([string]::IsNullOrWhiteSpace($script:LogPath)) {
   $probeProfile = if ([string]::IsNullOrWhiteSpace($Profile) -or $Profile -eq '__WBS_DEFAULT_PROFILE__') { 'workbuddy-cn' } else { $Profile }
-  $probeRoot = if ($env:WBSWITCH_DATA_DIR) { $env:WBSWITCH_DATA_DIR } else {
+  $probeRoot = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $DataDir } elseif ($env:WBSWITCH_DATA_DIR) { $env:WBSWITCH_DATA_DIR } else {
     $appDataRoot = Join-Path $env:APPDATA 'WorkDaddy'
     if ($probeProfile -eq 'workbuddy-cn') { $appDataRoot } else { Join-Path $appDataRoot ('profiles\' + $probeProfile) }
   }
   $script:LogPath = Join-Path (Join-Path $probeRoot 'update') 'apply.log'
 }
+Remove-Utf8Bom -Path $script:LogPath
 $receiptDirectory = Split-Path -Parent $script:LogPath
 if ([string]::IsNullOrWhiteSpace($receiptDirectory)) { $receiptDirectory = $env:TEMP }
 $script:ReceiptPath = Join-Path $receiptDirectory 'apply-attempt.json'
@@ -262,11 +282,17 @@ if (-not (Test-SameWindowsPath -Left $PSScriptRoot -Right (Join-Path $AppDir 'sc
   exit 1
 }
 $dataRoot = if ($env:WBSWITCH_DATA_DIR) { $env:WBSWITCH_DATA_DIR } else { Join-Path $env:APPDATA 'WorkDaddy' }
-$DataDir = if ($env:WBSWITCH_DATA_DIR) { $dataRoot } elseif ($Profile -eq 'workbuddy-cn') { $dataRoot } else { Join-Path $dataRoot ('profiles\' + $Profile) }
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+  $DataDir = if ($env:WBSWITCH_DATA_DIR) { $dataRoot } elseif ($Profile -eq 'workbuddy-cn') { $dataRoot } else { Join-Path $dataRoot ('profiles\' + $Profile) }
+}
 $LogDir = Join-Path $DataDir 'update'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 if ([string]::IsNullOrWhiteSpace($LogPath)) { $LogPath = Join-Path $LogDir 'apply.log' }
 $script:LogPath = $LogPath
+Remove-Utf8Bom -Path $script:LogPath
+if (-not (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
+  try { [IO.File]::WriteAllText($script:LogPath, '', (New-Object System.Text.UTF8Encoding($false))) } catch {}
+}
 $transcriptStarted = $false
 try {
   Start-Transcript -Path $LogPath -Append -Force | Out-Null
@@ -289,6 +315,17 @@ function Stop-WorkBuddyForUpdate {
   if ($stopped -gt 0) { Write-ApplyLog "已停止 $processName 进程数=$stopped，释放安装目录文件锁" }
 }
 
+function Read-ApplyApiToken {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  try {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $raw = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+    return $raw.Trim()
+  } catch {
+    return ''
+  }
+}
+
 function Wait-ApplyDaemonReady {
   param(
     [Parameter(Mandatory = $true)][string]$ExpectedVersion,
@@ -302,39 +339,61 @@ function Wait-ApplyDaemonReady {
     'codebuddy-cn' = @(47834, 17834, 27834, 37834)
     'codebuddy-intl' = @(47835, 17835, 27835, 37835)
   }
-  $candidatePorts = @([int]$Port) + @($profilePorts[$Profile])
+  # 保留候选优先级：调用方端口、ui-port.json 中的实际端口、profile 端口族。
+  $candidatePorts = @()
+  foreach ($candidate in (@([int]$Port) + @($profilePorts[$Profile]))) {
+    if ($candidate -ge 1024 -and $candidate -le 65535 -and $candidatePorts -notcontains $candidate) {
+      $candidatePorts += $candidate
+    }
+  }
   $uiPortStatePath = Join-Path $DataDir 'ui-port.json'
   if (Test-Path -LiteralPath $uiPortStatePath -PathType Leaf) {
     try {
       $uiPortState = Get-Content -LiteralPath $uiPortStatePath -Raw | ConvertFrom-Json
       if ($uiPortState.profileId -eq $Profile -and [int]$uiPortState.port -ge 1024 -and [int]$uiPortState.port -le 65535) {
-        $candidatePorts = @([int]$uiPortState.port) + $candidatePorts
+        $persistedPort = [int]$uiPortState.port
+        $candidatePorts = @($persistedPort) + @($candidatePorts | Where-Object { $_ -ne $persistedPort })
       }
     } catch {
       Write-ApplyLog "ui-port.json 无法解析，使用默认候选端口: $($_.Exception.Message)"
     }
   }
-  $candidatePorts = @($candidatePorts | Sort-Object -Unique)
-  # /api/status 的公开分支已不返回 pid / cdp 端口，安装期的身份核对必须带 token
+  # /api/status 的公开分支不返回 pid / cdp 端口，安装期的身份核对必须带 token
   # 走鉴权分支，否则 Assert-DaemonStatusIdentity 会一直判定未就绪直到超时回滚。
-  $statusHeaders = @{}
+  # token 在每次轮询时重读：新 daemon 首次启动可能稍后才写出 .api-token。
   $statusTokenFile = Join-Path $DataDir '.api-token'
-  if (Test-Path -LiteralPath $statusTokenFile -PathType Leaf) {
-    $statusToken = Get-Content -LiteralPath $statusTokenFile -Raw -ErrorAction SilentlyContinue
-    if ($statusToken) { $statusHeaders['X-WorkDaddy-Token'] = $statusToken.Trim() }
-  }
+  $statusToken = ''
   $lastProbeError = ''
+  $retryDelayMs = 500
+  # 新 daemon 启动期事件循环可能被同步初始化阻塞数秒，2 秒超时会误判为 daemon 没起来。
+  $probeMaxTimeoutSec = 8
   while ([DateTimeOffset]::UtcNow -lt $Deadline) {
+    $freshToken = Read-ApplyApiToken -Path $statusTokenFile
+    if ($freshToken) { $statusToken = $freshToken }
+    $tokenAvailable = -not [string]::IsNullOrWhiteSpace($statusToken)
+    $statusHeaders = @{}
+    if ($tokenAvailable) { $statusHeaders['X-WorkDaddy-Token'] = $statusToken }
     foreach ($probePort in $candidatePorts) {
+      $remainingMs = [int][Math]::Floor(($Deadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+      if ($remainingMs -le 0) { break }
       try {
-        $status = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) -Method Get -Headers $statusHeaders -TimeoutSec 2
+        $probeTimeoutSec = [int][Math]::Min($probeMaxTimeoutSec, [Math]::Max(1, [Math]::Ceiling($remainingMs / 1000)))
+        $status = Invoke-RestMethod `
+          -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) `
+          -Method Get `
+          -Headers $statusHeaders `
+          -TimeoutSec $probeTimeoutSec `
+          -UseBasicParsing `
+          -ErrorAction Stop
         [void](Assert-DaemonStatusIdentity `
           -Status $status `
           -Port ([int]$probePort) `
           -ExpectedProfile $Profile `
           -ExpectedVersion $ExpectedVersion `
           -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
-          -ExpectedBuildId $ExpectedBuildId)
+          -ExpectedBuildId $ExpectedBuildId `
+          -TokenAvailable $tokenAvailable `
+          -TokenFile $statusTokenFile)
         if ($status.version) {
           Write-ApplyLog "$Label 已就绪 version=$($status.version) port=$probePort"
           return $status
@@ -345,9 +404,47 @@ function Wait-ApplyDaemonReady {
     }
     $remaining = [int][Math]::Floor(($Deadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
     if ($remaining -le 0) { break }
-    Start-Sleep -Milliseconds ([int][Math]::Min(1000, $remaining))
+    Start-Sleep -Milliseconds ([int][Math]::Min($retryDelayMs, $remaining))
+    $retryDelayMs = [Math]::Min(2000, $retryDelayMs * 2)
   }
   throw "$Label 在统一截止时间前未就绪（最后错误：$lastProbeError）"
+}
+
+function Invoke-ApplySetupInstaller {
+  param(
+    [Parameter(Mandatory = $true)][string]$Package,
+    [Parameter(Mandatory = $true)][string]$TargetDir,
+    [Parameter(Mandatory = $true)][string]$LogDir
+  )
+  $setupLog = Join-Path $LogDir 'setup-install.log'
+  $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $TargetDir + '" /LOG="' + $setupLog + '"'
+  $installStageSeconds = [int]($script:StageTimeoutMs.install / 1000)
+  for ($installAttempt = 1; $installAttempt -le 2; $installAttempt++) {
+    try { if (Test-Path -LiteralPath $setupLog) { Remove-Item -LiteralPath $setupLog -Force -ErrorAction SilentlyContinue } } catch {}
+    $installer = Start-Process -FilePath $Package -ArgumentList $installerArgs `
+      -WorkingDirectory (Split-Path $Package) -PassThru -WindowStyle Hidden -ErrorAction Stop
+    $installDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+    $installWaitMs = [int][Math]::Floor(($installDeadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+    if ($installWaitMs -le 0) { throw 'Setup.exe 启动前安装阶段已超过统一截止时间' }
+    if (-not $installer.WaitForExit($installWaitMs)) {
+      try { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue } catch {}
+      throw ('Setup.exe 超过统一阶段截止时间（' + $installStageSeconds + ' 秒）未结束，已终止')
+    }
+    $exitCode = $installer.ExitCode
+    Write-ApplyLog "Setup.exe 已退出 attempt=$installAttempt code=$exitCode log=$setupLog"
+    if ($exitCode -eq 0) { return }
+    if ($exitCode -eq 1 -and $installAttempt -lt 2) {
+      # 静默安装不带 /SUPPRESSMSGBOXES 的交互重试会卡住隐藏窗口；先等待残留
+      # 安装器/文件锁释放，并再次清理可能自动重启的客户端，再延迟重试一次。
+      Write-ApplyLog 'Setup.exe 静默安装返回 code=1，延迟并清理残留客户端后重试一次'
+      Start-Sleep -Milliseconds 2000
+      Stop-WorkBuddyForUpdate
+      Start-Sleep -Milliseconds 1000
+      continue
+    }
+    $manualHint = if ($Package) { ' 请手动运行安装包: ' + $Package } else { '' }
+    throw ("Setup.exe 安装失败 (code=" + $exitCode + ")" + $manualHint)
+  }
 }
 
 function Rollback-App {
@@ -445,17 +542,7 @@ try {
       Write-ApplyLog "已备份旧安装目录到 $oldDir"
     }
     Set-ApplyStage 'install'
-    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $AppDir + '"'
-    $installer = Start-Process -FilePath $SrcPackage -ArgumentList $installerArgs -WorkingDirectory (Split-Path $SrcPackage) -PassThru -WindowStyle Hidden -ErrorAction Stop
-    $installDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
-    $installWaitMs = [int][Math]::Floor(($installDeadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
-    if ($installWaitMs -le 0) { throw 'Setup.exe 启动前安装阶段已超过统一截止时间' }
-    if (-not $installer.WaitForExit($installWaitMs)) {
-      try { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue } catch {}
-      throw ('Setup.exe 超过统一阶段截止时间（' + [int]($script:StageTimeoutMs.install / 1000) + ' 秒）未结束，已终止')
-    }
-    Write-ApplyLog "Setup.exe 已退出 code=$($installer.ExitCode)"
-    if ($installer.ExitCode -ne 0) { throw "Setup.exe 安装失败 (code=$($installer.ExitCode))" }
+    Invoke-ApplySetupInstaller -Package $SrcPackage -TargetDir $AppDir -LogDir $LogDir
     Set-ApplyStage 'copy'
     $sourceDaemonVersion = $packageVersion
     $sourceBuildId = ''
@@ -491,6 +578,21 @@ try {
   }
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
   Set-ApplyStage 'extract'
+  # 解包前先校验条目：绝对路径、上级目录（..）和盘符一律拒绝，避免被替换的
+  # 更新包借 Expand-Archive 写出目标目录之外（zip-slip）。
+  Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+  $zip = [IO.Compression.ZipFile]::OpenRead($SrcPackage)
+  try {
+    foreach ($entry in $zip.Entries) {
+      $entryName = [string]$entry.FullName
+      if ([string]::IsNullOrWhiteSpace($entryName)) { continue }
+      if ($entryName -match '^[\\/]' -or $entryName -match '(^|[\\/])\.\.([\\/]|$)' -or $entryName -match ':') {
+        throw "更新包包含非法路径条目: $entryName"
+      }
+    }
+  } finally {
+    $zip.Dispose()
+  }
   Expand-Archive -LiteralPath $SrcPackage -DestinationPath $tmpDir -Force
   $srcRoot = $tmpDir
   if (-not (Test-Path (Join-Path $tmpDir 'scripts\daemon.js'))) {

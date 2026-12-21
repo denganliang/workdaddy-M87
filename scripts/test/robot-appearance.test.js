@@ -88,3 +88,14 @@ test('已移除的 theme 不能再被设置为外观', () => {
   assert.equal(appearance.get(), 'black', 'set(theme) 必须被拒绝');
   assert.equal(ctx.store['wbs-fab-style'], undefined, '被拒绝的值不得写入存档');
 });
+
+test('悬浮机器人保留天线和球但不再发光', () => {
+  assert.match(injectSource, /<span class="wbs-fab-antenna" aria-hidden="true"><\/span>/, '天线杆保留');
+  assert.match(injectSource, /<span class="wbs-fab-antenna-dot" aria-hidden="true"><\/span>/, '天线球保留，不再是休眠灯');
+  const dotCss = injectSource.match(/\.wbs-fab-antenna-dot\{[^}]*\}/);
+  assert.ok(dotCss, '天线球样式必须存在');
+  assert.doesNotMatch(dotCss[0], /box-shadow|animation|#[0-9a-f]{3,6}\(/, '天线球只跟机器人同色，不发光');
+  assert.ok(!injectSource.includes('wbs-fab-sleep-light'), '休眠小灯已改为普通天线球');
+  assert.ok(!injectSource.includes('wbs-sleep-pulse'), '小灯呼吸动画已移除');
+  assert.ok(!/sleep-on|sleep-until-done/.test(injectSource), '休眠态样式钩子已移除');
+});

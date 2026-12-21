@@ -12,6 +12,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { copyTreeSync } = require('./atomic-file-write.js');
 
 const QUARANTINE_DIR_NAME = 'quarantine';
 
@@ -89,7 +90,7 @@ function movePath(source, target, stat) {
   );
   try {
     if (stat.isDirectory() && !stat.isSymbolicLink()) {
-      fs.cpSync(source, staging, { recursive: true, dereference: false, errorOnExist: true, force: false });
+      copyTreeSync(source, staging);
     } else if (stat.isSymbolicLink()) {
       fs.symlinkSync(fs.readlinkSync(source), staging);
     } else {
@@ -100,7 +101,96 @@ function movePath(source, target, stat) {
     try { fs.rmSync(staging, { recursive: true, force: true }); } catch (_) {}
     throw error;
   }
+  // 跨分区移动只有源文件真正删除才算完成：失败必须向上抛，让调用方保留
+  // 数据库行作为重试锚点，否则会出现「数据库行已删、源正文仍残留」。
   fs.rmSync(source, { recursive: true, force: true });
+}
+
+// 文件内容逐块比较：先比大小，再以固定缓冲读取，避免把大文件整份读进内存。
+// 任何一侧读取失败都按不一致处理（向上抛错或返回 false），绝不误删源文件。
+const CONTENT_COMPARE_CHUNK = 64 * 1024;
+
+function sameFileContent(source, dest, sourceStat, destStat) {
+  if (!destStat.isFile() || destStat.isSymbolicLink()) return false;
+  if (destStat.size !== sourceStat.size) return false;
+  if (sourceStat.size === 0) return true;
+  const left = fs.openSync(source, 'r');
+  let right = null;
+  try {
+    right = fs.openSync(dest, 'r');
+    const leftBuffer = Buffer.allocUnsafe(CONTENT_COMPARE_CHUNK);
+    const rightBuffer = Buffer.allocUnsafe(CONTENT_COMPARE_CHUNK);
+    let position = 0;
+    let remaining = sourceStat.size;
+    while (remaining > 0) {
+      const length = Math.min(CONTENT_COMPARE_CHUNK, remaining);
+      const leftCount = fs.readSync(left, leftBuffer, 0, length, position);
+      const rightCount = fs.readSync(right, rightBuffer, 0, length, position);
+      if (leftCount !== rightCount) return false;
+      if (leftCount <= 0) return false;
+      if (!leftBuffer.subarray(0, leftCount).equals(rightBuffer.subarray(0, rightCount))) return false;
+      position += leftCount;
+      remaining -= leftCount;
+    }
+    return true;
+  } finally {
+    try { fs.closeSync(left); } catch (_) {}
+    if (right !== null) { try { fs.closeSync(right); } catch (_) {} }
+  }
+}
+
+function readTreeEntries(root) {
+  const entries = new Map();
+  const walk = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const rel = prefix ? prefix + '/' + entry.name : entry.name;
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) {
+        entries.set(rel, { type: 'link', target: fs.readlinkSync(full), full, stat });
+      } else if (stat.isDirectory()) {
+        entries.set(rel, { type: 'dir', full, stat });
+        walk(full, rel);
+      } else if (stat.isFile()) {
+        entries.set(rel, { type: 'file', full, stat });
+      } else {
+        entries.set(rel, { type: 'other', full, stat });
+      }
+    }
+  };
+  walk(root, '');
+  return entries;
+}
+
+// 隔离区已有同名条目时，必须先确认它就是源内容的完整副本，再清理源文件。
+function sameTreeContent(source, dest, stat) {
+  let destStat;
+  try { destStat = fs.lstatSync(dest); } catch (_) { return false; }
+  if (stat.isSymbolicLink()) {
+    if (!destStat.isSymbolicLink()) return false;
+    return fs.readlinkSync(source) === fs.readlinkSync(dest);
+  }
+  if (stat.isDirectory()) {
+    if (!destStat.isDirectory() || destStat.isSymbolicLink()) return false;
+    const left = readTreeEntries(source);
+    const right = readTreeEntries(dest);
+    if (left.size !== right.size) return false;
+    for (const [relative, leftEntry] of left) {
+      const rightEntry = right.get(relative);
+      if (!rightEntry || rightEntry.type !== leftEntry.type) return false;
+      if (leftEntry.type === 'dir') continue;
+      if (leftEntry.type === 'link') {
+        if (leftEntry.target !== rightEntry.target) return false;
+      } else if (leftEntry.type === 'file') {
+        if (!sameFileContent(leftEntry.full, rightEntry.full, leftEntry.stat, rightEntry.stat)) return false;
+      } else if (leftEntry.stat.size !== rightEntry.stat.size) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!destStat.isFile() || destStat.isSymbolicLink()) return false;
+  return sameFileContent(source, dest, stat, destStat);
 }
 
 // 搬回时目标父级可能已被换成链接（搬过去之后用户改过数据根结构），逐级检查
@@ -133,17 +223,26 @@ function sessionRelatives(id) {
   ];
 }
 
+// 文件被备份/索引服务锁住时，Windows 上 rename/rm 抛这三个错误码；删除链路可以
+// 跳过该文件交给延迟清理，其它错误仍必须抛出回滚整单事务。
+const SKIPPABLE_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
 /**
  * 把某个会话的消息文件搬进隔离区。
  *
  * dataRoot: WorkBuddy 数据根（PROFILE.dataRoot）
  * id: 会话 id
  * targetDir: quarantineSessionDir(...)
+ * options.skipLocked: 删除链路用；单个文件被占用/中途消失时跳过而不是抛错，
+ *   已搬走的文件仍返回，残留文件由调用方登记延迟清理。
+ * options.onSkip(info): 跳过或源残留时的通知（info = { id, path, code, message, partial }）。
  *
- * 返回搬走的相对路径列表。任何一步失败都抛错，调用方必须按「未完成」处理。
+ * 返回搬走的相对路径列表。默认任何一步失败都抛错，调用方必须按「未完成」处理。
  */
-function quarantineSessionFiles(dataRoot, id, targetDir) {
+function quarantineSessionFiles(dataRoot, id, targetDir, options = {}) {
   if (!isValidSessionId(id)) throw new Error('无效的会话 ID');
+  const skipLocked = !!(options && options.skipLocked === true);
+  const onSkip = options && typeof options.onSkip === 'function' ? options.onSkip : null;
   let root;
   try {
     root = fs.realpathSync(dataRoot);
@@ -156,6 +255,18 @@ function quarantineSessionFiles(dataRoot, id, targetDir) {
   if (!destination) throw new Error('缺少隔离区目录');
   fs.mkdirSync(destination, { recursive: true, mode: 0o700 });
   const moved = [];
+  const reportSkip = (relative, error, partial) => {
+    if (!onSkip) return;
+    try {
+      onSkip({
+        id,
+        path: relative,
+        code: String(error && error.code || ''),
+        message: String(error && error.message || error),
+        partial: partial === true,
+      });
+    } catch (_) {}
+  };
   const move = (target) => {
     let stat;
     try { stat = fs.lstatSync(target); }
@@ -163,10 +274,56 @@ function quarantineSessionFiles(dataRoot, id, targetDir) {
     if (!assertNoSymlinkParents(root, target)) return false;
     const relative = assertInside(root, target);
     const dest = path.join(destination, relative);
-    if (fs.existsSync(dest)) throw new Error('隔离区已存在同名条目: ' + relative);
-    movePath(target, dest, stat);
-    moved.push(relative);
-    return true;
+    if (fs.existsSync(dest)) {
+      // 上次跨分区移动已复制成功但源文件未删干净：只有内容完全一致才按已隔离
+      // 处理并清理源文件；不一致说明隔离区不是这份正文，必须报错保留锚点。
+      let same = false;
+      try {
+        same = sameTreeContent(target, dest, stat);
+      } catch (error) {
+        if (skipLocked && SKIPPABLE_LOCK_CODES.has(String(error && error.code || ''))) {
+          reportSkip(relative, error, true);
+          return false;
+        }
+        throw error;
+      }
+      if (!same) {
+        throw new Error('隔离区已存在同名条目且内容不一致 已停止搬迁');
+      }
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch (error) {
+        const code = String(error && error.code || '');
+        if (skipLocked && (SKIPPABLE_LOCK_CODES.has(code) || code === 'ENOENT')) {
+          // 隔离区已经有完整副本，源残留交给延迟清理，仍按已搬走记为成功。
+          if (code !== 'ENOENT') reportSkip(relative, error, true);
+          moved.push(relative);
+          return true;
+        }
+        throw error;
+      }
+      moved.push(relative);
+      return true;
+    }
+    try {
+      movePath(target, dest, stat);
+      moved.push(relative);
+      return true;
+    } catch (error) {
+      if (!skipLocked) throw error;
+      const code = String(error && error.code || '');
+      // 检查后、搬移前文件已被删掉：按已不存在处理，不算失败。
+      if (code === 'ENOENT') return false;
+      if (!SKIPPABLE_LOCK_CODES.has(code)) throw error;
+      // 跨分区复制已完成（目标已生成）但删源被占用：隔离区副本完整，源残留交给延迟清理。
+      if (fs.existsSync(dest)) {
+        moved.push(relative);
+        reportSkip(relative, error, true);
+        return true;
+      }
+      reportSkip(relative, error, false);
+      return false;
+    }
   };
   // projects/<项目>/<id>.jsonl 与 <id>/ 是消息正文核心。
   const projectsDir = path.join(root, 'projects');
@@ -240,7 +397,7 @@ function restoreQuarantinedFiles(operationDir, dataRoot) {
         result.failed++;
         result.errors.push({
           relative: relative.split(path.sep).join('/'),
-          message: '隔离区条目的首层不是已知数据根目录，已拒绝搬回',
+          message: '隔离区条目的首层不是已知数据根目录 已拒绝搬回',
         });
         return;
       }

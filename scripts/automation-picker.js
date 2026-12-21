@@ -243,7 +243,7 @@ var automationInspectState = { active: false, hoverEl: null, hoverOutline: null,
         selectNode(selected);
         mask.querySelector('.wbs-auto-ins-close').focus();
       } catch (err) {
-        try { toast('检查失败：' + String(err && err.message || err).slice(0, 80), true, root); } catch (_) {}
+        try { toast('检查失败 ' + String(err && err.message || err).slice(0, 80), true, root); } catch (_) {}
       }
     }
     function stopAutomationInspect() {
@@ -316,7 +316,7 @@ var automationInspectState = { active: false, hoverEl: null, hoverOutline: null,
       document.addEventListener('keydown', onAutomationInspectKey, true);
       var tip = document.createElement('div');
       tip.id = 'wbs-auto-inspect-tip';
-      tip.textContent = '拾取模式：移动鼠标高亮元素，点击选中（Esc 退出）';
+      tip.textContent = '拾取模式 移动鼠标高亮元素 点击选中 Esc 退出';
       document.body.appendChild(tip);
       applyI18n(tip);
     }
